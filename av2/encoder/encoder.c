@@ -1945,6 +1945,8 @@ static AVM_INLINE void free_thread_data(AV2_COMP *cpi) {
     thread_data->td->dv_joint_shell_cost = NULL;
     avm_free(thread_data->td->tx_result_cache);
     thread_data->td->tx_result_cache = NULL;
+    avm_free(thread_data->td->bawp_cache);
+    thread_data->td->bawp_cache = NULL;
     avm_free(thread_data->td->mb_rd_record);
     thread_data->td->mb_rd_record = NULL;
     avm_free(thread_data->td->winner_mode_stats);

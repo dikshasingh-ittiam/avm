@@ -1782,37 +1782,18 @@ static void derive_number_ref_samples_bawp(bool above_valid, bool left_valid,
   }
 }
 
-// Derive the scaling factor and offset of
-// block adaptive weighted prediction mode.
-// One row from the top boundary and one
-// column from the left boundary are used in
-// the less square error process.
-static void derive_bawp_parameters(MACROBLOCKD *xd, uint16_t *recon_top,
-                                   uint16_t *recon_left, int rec_stride,
-                                   uint16_t *ref_top, uint16_t *ref_left,
-                                   int ref_stride, int ref, int plane, int bw,
-                                   int bh) {
-  MB_MODE_INFO *mbmi = xd->mi[0];
-  if (!mbmi->morph_pred) assert(mbmi->bawp_flag[0] >= 1);
-  // only integer position of reference, may
-  // need to consider fractional position of
-  // ref samples
+// Compute BAWP boundary sums (sum_x, sum_y, and optionally sum_xx, sum_xy)
+// over clamped top/left neighbor rows (bw, bh already clamped to max samples).
+void av2_bawp_compute_sums_c(const uint16_t *recon_top,
+                             const uint16_t *recon_left, int rec_stride,
+                             const uint16_t *ref_top, const uint16_t *ref_left,
+                             int ref_stride, int bw, int bh, int up_available,
+                             int left_available, int need_quad, int *sum_x_out,
+                             int *sum_y_out, int *sum_xx_out, int *sum_xy_out,
+                             int *count_out) {
   int count = 0;
   int sum_x = 0, sum_y = 0, sum_xy = 0, sum_xx = 0;
 
-  const int max_numb_each_size =
-      plane ? (BAWP_MAX_REF_NUMB >> 1) : BAWP_MAX_REF_NUMB;
-  // Clamp the bw and bh to use up to 16
-  // samples in the left and above
-  bw = AVMMIN(bw, max_numb_each_size);
-  bh = AVMMIN(bh, max_numb_each_size);
-
-  // Make the number of samples in each side
-  // to 4, 8, or 16 by padding. If the number
-  // of sample in a side is smaller than 3,
-  // dont use the reference in this side (set
-  // the corresponding elements in
-  // blk_size_log2_bawp to zero).
   const int log2_width = blk_size_log2_bawp[bw];
   const int width = log_to_blk_size[log2_width];
 
@@ -1820,92 +1801,226 @@ static void derive_bawp_parameters(MACROBLOCKD *xd, uint16_t *recon_top,
   const int height = log_to_blk_size[log2_height];
 
   int numb_up = 0, numb_left = 0;
-  derive_number_ref_samples_bawp(xd->up_available, xd->left_available, width,
+  derive_number_ref_samples_bawp(up_available != 0, left_available != 0, width,
                                  height, &numb_up, &numb_left);
 
-  uint16_t ref_pad[BAWP_MAX_REF_NUMB] = { 0 };
-  uint16_t recon_pad[BAWP_MAX_REF_NUMB] = { 0 };
-
   if (numb_up) {
-    const int step = (int)width / numb_up;
+    const int step = width / numb_up;
     const int start = step == 1 ? 0 : step >> 1;
-    const int delta_w = width - bw;
-
-    for (int i = 0; i < bw; ++i) {
-      ref_pad[i] = ref_top[i];
-      recon_pad[i] = recon_top[i];
-    }
-    // Padding
-    if (delta_w > 0) {
-      for (int i = 0; i < delta_w; i++) {
+    if (bw >= width) {
+      if (need_quad) {
+        for (int i = start; i < width; i += step) {
+          const int rx = ref_top[i];
+          const int ry = recon_top[i];
+          sum_x += rx;
+          sum_y += ry;
+          sum_xy += rx * ry;
+          sum_xx += rx * rx;
+        }
+      } else {
+        for (int i = start; i < width; i += step) {
+          sum_x += ref_top[i];
+          sum_y += recon_top[i];
+        }
+      }
+    } else {
+      uint16_t ref_pad[BAWP_MAX_REF_NUMB];
+      uint16_t recon_pad[BAWP_MAX_REF_NUMB];
+      const int delta_w = width - bw;
+      for (int i = 0; i < bw; ++i) {
+        ref_pad[i] = ref_top[i];
+        recon_pad[i] = recon_top[i];
+      }
+      for (int i = 0; i < delta_w; ++i) {
         ref_pad[i + bw] = ref_pad[i];
         recon_pad[i + bw] = recon_pad[i];
       }
-    }
-
-    for (int i = start; i < width; i = i + step) {
-      sum_x += ref_pad[i];
-      sum_y += recon_pad[i];
-      sum_xy += ref_pad[i] * recon_pad[i];
-      sum_xx += ref_pad[i] * ref_pad[i];
+      if (need_quad) {
+        for (int i = start; i < width; i += step) {
+          const int rx = ref_pad[i];
+          const int ry = recon_pad[i];
+          sum_x += rx;
+          sum_y += ry;
+          sum_xy += rx * ry;
+          sum_xx += rx * rx;
+        }
+      } else {
+        for (int i = start; i < width; i += step) {
+          sum_x += ref_pad[i];
+          sum_y += recon_pad[i];
+        }
+      }
     }
     count += numb_up;
   }
 
   if (numb_left) {
-    const int step_left = (int)height / numb_left;
+    const int step_left = height / numb_left;
     const int start_left = step_left == 1 ? 0 : step_left >> 1;
-    const int delta = height - bh;
-
-    for (int i = 0; i < bh; ++i) {
-      ref_pad[i] = ref_left[0];
-      recon_pad[i] = recon_left[0];
-
-      recon_left += rec_stride;
-      ref_left += ref_stride;
-    }
-    // Padding
-    if (delta > 0) {
-      for (int i = 0; i < delta; i++) {
+    if (bh >= height) {
+      const uint16_t *r_ptr = ref_left + start_left * ref_stride;
+      const uint16_t *c_ptr = recon_left + start_left * rec_stride;
+      const int r_step = step_left * ref_stride;
+      const int c_step = step_left * rec_stride;
+      if (need_quad) {
+        for (int i = 0; i < numb_left; ++i) {
+          const int rx = r_ptr[0];
+          const int ry = c_ptr[0];
+          sum_x += rx;
+          sum_y += ry;
+          sum_xy += rx * ry;
+          sum_xx += rx * rx;
+          r_ptr += r_step;
+          c_ptr += c_step;
+        }
+      } else {
+        for (int i = 0; i < numb_left; ++i) {
+          sum_x += r_ptr[0];
+          sum_y += c_ptr[0];
+          r_ptr += r_step;
+          c_ptr += c_step;
+        }
+      }
+    } else {
+      uint16_t ref_pad[BAWP_MAX_REF_NUMB];
+      uint16_t recon_pad[BAWP_MAX_REF_NUMB];
+      const int delta = height - bh;
+      for (int i = 0; i < bh; ++i) {
+        ref_pad[i] = ref_left[0];
+        recon_pad[i] = recon_left[0];
+        recon_left += rec_stride;
+        ref_left += ref_stride;
+      }
+      for (int i = 0; i < delta; ++i) {
         ref_pad[i + bh] = ref_pad[i];
         recon_pad[i + bh] = recon_pad[i];
       }
-    }
-    for (int i = start_left; i < height; i = i + step_left) {
-      sum_x += ref_pad[i];
-      sum_y += recon_pad[i];
-      sum_xy += ref_pad[i] * recon_pad[i];
-      sum_xx += ref_pad[i] * ref_pad[i];
+      if (need_quad) {
+        for (int i = start_left; i < height; i += step_left) {
+          const int rx = ref_pad[i];
+          const int ry = recon_pad[i];
+          sum_x += rx;
+          sum_y += ry;
+          sum_xy += rx * ry;
+          sum_xx += rx * rx;
+        }
+      } else {
+        for (int i = start_left; i < height; i += step_left) {
+          sum_x += ref_pad[i];
+          sum_y += recon_pad[i];
+        }
+      }
     }
     count += numb_left;
   }
 
-  const int16_t shift = 8;  // maybe a smaller value can be used
+  *sum_x_out = sum_x;
+  *sum_y_out = sum_y;
+  *sum_xx_out = sum_xx;
+  *sum_xy_out = sum_xy;
+  *count_out = count;
+}
 
-  if (mbmi->bawp_flag[0] > 1 && plane == 0) {
+void av2_bawp_finalize_params(const AV2_COMMON *cm, MB_MODE_INFO *mbmi, int ref,
+                              int plane, int sum_x, int sum_y, int sum_xx,
+                              int sum_xy, int count) {
+  const int16_t shift = 8;  // maybe a smaller value can be used
+  const int is_explicit = (mbmi->bawp_flag[0] > 1 && plane == 0 && !mbmi->morph_pred);
+
+  if (is_explicit) {
+    const int first_ref_dist =
+        cm->ref_frame_relative_dist[mbmi->ref_frame[0]];
+    const int bawp_scale_table[3][EXPLICIT_BAWP_SCALE_CNT] = { { -1, 1 },
+                                                               { -2, 2 },
+                                                               { -3, 3 } };
+    const int list_index =
+        (mbmi->mode == NEARMV)
+            ? 0
+            : ((mbmi->mode == NEWMV && mbmi->use_amvd) ? 1 : 2);
+
+    int delta_scales = bawp_scale_table[list_index][mbmi->bawp_flag[0] - 2];
+    const int delta_sign = delta_scales > 0 ? 1 : -1;
+    const int delta_magnitude = delta_sign * delta_scales;
+    if (first_ref_dist > 4) delta_scales = delta_sign * (delta_magnitude + 1);
+    mbmi->bawp_alpha[plane][ref] = 256 + (delta_scales * 16);
+
     if (count > 0) {
-      const int beta = derive_linear_parameters_beta(
-          sum_x, sum_y, count, shift, mbmi->bawp_alpha[plane][ref]);
-      mbmi->bawp_beta[plane][ref] = beta;
+      assert((count & (count - 1)) == 0);
+      const int log2_cnt = get_msb(count);
+      const int32_t num =
+          (sum_y << shift) - sum_x * mbmi->bawp_alpha[plane][ref];
+      const int32_t bias = (num < 0) ? (count - 1) : 0;
+      mbmi->bawp_beta[plane][ref] = (num + bias) >> log2_cnt;
     } else {
       mbmi->bawp_beta[plane][ref] = -(1 << (shift - 1));
     }
-  } else {
-    if (count > 0) {
-      if (plane == 0) {
-        const int16_t alpha = derive_linear_parameters_alpha(
-            sum_x, sum_y, sum_xx, sum_xy, count, shift);
-        mbmi->bawp_alpha[plane][ref] = (alpha == 0) ? (1 << shift) : alpha;
-      } else {
-        mbmi->bawp_alpha[plane][ref] = mbmi->bawp_alpha[0][ref];
-      }
+    return;
+  }
 
-      const int beta = derive_linear_parameters_beta(
-          sum_x, sum_y, count, shift, mbmi->bawp_alpha[plane][ref]);
-      mbmi->bawp_beta[plane][ref] = beta;
+  if (count > 0) {
+    assert((count & (count - 1)) == 0);
+    const int log2_cnt = get_msb(count);
+    if (plane == 0) {
+      const int32_t der =
+          sum_xx - (int32_t)(((uint64_t)sum_x * (uint64_t)sum_x) >> log2_cnt);
+      const int32_t nor =
+          sum_xy - (int32_t)(((uint64_t)sum_x * (uint64_t)sum_y) >> log2_cnt);
+      const int16_t alpha =
+          (der == 0 || nor == 0) ? 0 : resolve_divisor_32_CfL(nor, der, shift);
+      mbmi->bawp_alpha[plane][ref] = (alpha == 0) ? (1 << shift) : alpha;
     } else {
-      mbmi->bawp_alpha[plane][ref] = 1 << shift;
-      mbmi->bawp_beta[plane][ref] = -(1 << (shift - 1));
+      mbmi->bawp_alpha[plane][ref] = mbmi->bawp_alpha[0][ref];
+    }
+
+    const int32_t num =
+        (sum_y << shift) - sum_x * mbmi->bawp_alpha[plane][ref];
+    const int32_t bias = (num < 0) ? (count - 1) : 0;
+    mbmi->bawp_beta[plane][ref] = (num + bias) >> log2_cnt;
+  } else {
+    mbmi->bawp_alpha[plane][ref] = 1 << shift;
+    mbmi->bawp_beta[plane][ref] = -(1 << (shift - 1));
+  }
+}
+
+// Derive the scaling factor and offset of
+// block adaptive weighted prediction mode.
+// One row from the top boundary and one
+// column from the left boundary are used in
+// the less square error process.
+static void derive_bawp_parameters(const AV2_COMMON *cm, MACROBLOCKD *xd,
+                                   uint16_t *recon_top, uint16_t *recon_left,
+                                   int rec_stride, uint16_t *ref_top,
+                                   uint16_t *ref_left, int ref_stride, int ref,
+                                   int plane, int bw, int bh) {
+  MB_MODE_INFO *mbmi = xd->mi[0];
+  if (!mbmi->morph_pred) assert(mbmi->bawp_flag[0] >= 1);
+
+  const int max_numb_each_size =
+      plane ? (BAWP_MAX_REF_NUMB >> 1) : BAWP_MAX_REF_NUMB;
+  // Clamp the bw and bh to use up to 16 samples in the left and above.
+  bw = AVMMIN(bw, max_numb_each_size);
+  bh = AVMMIN(bh, max_numb_each_size);
+
+  const int need_quad =
+      (plane == 0) && (mbmi->morph_pred || mbmi->bawp_flag[0] == 1);
+  int sum_x = 0, sum_y = 0, sum_xx = 0, sum_xy = 0, count = 0;
+  av2_bawp_compute_sums(recon_top, recon_left, rec_stride, ref_top, ref_left,
+                        ref_stride, bw, bh, xd->up_available,
+                        xd->left_available, need_quad, &sum_x, &sum_y, &sum_xx,
+                        &sum_xy, &count);
+  av2_bawp_finalize_params(cm, mbmi, ref, plane, sum_x, sum_y, sum_xx, sum_xy,
+                           count);
+}
+
+// Generate weighted prediction of the block from separate src to dst.
+void av2_make_bawp_block_src_c(const uint16_t *src, int src_stride,
+                               uint16_t *dst, int dst_stride, int16_t alpha,
+                               int32_t beta, int shift, int bw, int bh,
+                               int bd) {
+  for (int j = 0; j < bh; ++j) {
+    for (int i = 0; i < bw; ++i) {
+      dst[j * dst_stride + i] = clip_pixel_highbd(
+          (src[j * src_stride + i] * alpha + beta) >> shift, bd);
     }
   }
 }
@@ -1913,12 +2028,8 @@ static void derive_bawp_parameters(MACROBLOCKD *xd, uint16_t *recon_top,
 // Generate weighted prediction of the block.
 void av2_make_bawp_block_c(uint16_t *dst, int dst_stride, int16_t alpha,
                            int32_t beta, int shift, int bw, int bh, int bd) {
-  for (int j = 0; j < bh; ++j) {
-    for (int i = 0; i < bw; ++i) {
-      dst[j * dst_stride + i] = clip_pixel_highbd(
-          (dst[j * dst_stride + i] * alpha + beta) >> shift, bd);
-    }
-  }
+  av2_make_bawp_block_src_c(dst, dst_stride, dst, dst_stride, alpha, beta,
+                            shift, bw, bh, bd);
 }
 
 // generate inter prediction of a block coded
@@ -1989,25 +2100,8 @@ void av2_build_one_bawp_inter_predictor(
     uint16_t *ref_buf = pd->pre[ref].buf + y_off_p * ref_stride + x_off_p;
     uint16_t *ref_top = ref_buf - BAWP_REF_LINES * ref_stride;
     uint16_t *ref_left = ref_buf - BAWP_REF_LINES;
-    if (mbmi->bawp_flag[0] > 1 && plane == 0) {
-      const int first_ref_dist =
-          cm->ref_frame_relative_dist[mbmi->ref_frame[0]];
-      const int bawp_scale_table[3][EXPLICIT_BAWP_SCALE_CNT] = { { -1, 1 },
-                                                                 { -2, 2 },
-                                                                 { -3, 3 } };
-      const int list_index =
-          (mbmi->mode == NEARMV)
-              ? 0
-              : ((mbmi->mode == NEWMV && mbmi->use_amvd) ? 1 : 2);
 
-      int delta_scales = bawp_scale_table[list_index][mbmi->bawp_flag[0] - 2];
-      const int delta_sign = delta_scales > 0 ? 1 : -1;
-      const int delta_magtitude = delta_sign * delta_scales;
-      if (first_ref_dist > 4) delta_scales = delta_sign * (delta_magtitude + 1);
-      mbmi->bawp_alpha[plane][ref] = 256 + (delta_scales * 16);
-    }
-
-    derive_bawp_parameters(xd, recon_top, recon_left, recon_stride, ref_top,
+    derive_bawp_parameters(cm, xd, recon_top, recon_left, recon_stride, ref_top,
                            ref_left, ref_stride, ref, plane, ref_w, ref_h);
   }
 
@@ -4153,17 +4247,12 @@ bool av2_build_morph_pred(const AV2_COMMON *const cm, MACROBLOCKD *const xd,
   uint16_t *ref_buf = recon_buf + dv.row * dst_stride + dv.col;
   uint16_t *ref_top = ref_buf - BAWP_REF_LINES * dst_stride;
   uint16_t *ref_left = ref_buf - BAWP_REF_LINES;
-  derive_bawp_parameters(xd, recon_top, recon_left, dst_stride, ref_top,
+  derive_bawp_parameters(cm, xd, recon_top, recon_left, dst_stride, ref_top,
                          ref_left, dst_stride, /*ref=*/0, /*plane=*/0, ref_w,
                          ref_h);
   int16_t alpha = mbmi->bawp_alpha[0][0];
   int32_t beta = mbmi->bawp_beta[0][0];
   const int shift = 8;
-  for (int j = 0; j < bh; ++j) {
-    for (int i = 0; i < bw; ++i) {
-      dst[j * dst_stride + i] = clip_pixel_highbd(
-          (dst[j * dst_stride + i] * alpha + beta) >> shift, xd->bd);
-    }
-  }
+  av2_make_bawp_block(dst, dst_stride, alpha, beta, shift, bw, bh, xd->bd);
   return true;
 }

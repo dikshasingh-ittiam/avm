@@ -221,6 +221,12 @@ specialize qw/av2_avg_pooling_pdiff_gradients avx2/;
 add_proto qw/void av2_make_bawp_block/, "uint16_t *dst, int dst_stride, int16_t alpha, int32_t beta, int shift, int bw, int bh, int bd";
 specialize qw/av2_make_bawp_block avx2/;
 
+add_proto qw/void av2_make_bawp_block_src/, "const uint16_t *src, int src_stride, uint16_t *dst, int dst_stride, int16_t alpha, int32_t beta, int shift, int bw, int bh, int bd";
+specialize qw/av2_make_bawp_block_src avx2/;
+
+add_proto qw/void av2_bawp_compute_sums/, "const uint16_t *recon_top, const uint16_t *recon_left, int rec_stride, const uint16_t *ref_top, const uint16_t *ref_left, int ref_stride, int bw, int bh, int up_available, int left_available, int need_quad, int *sum_x_out, int *sum_y_out, int *sum_xx_out, int *sum_xy_out, int *count_out";
+specialize qw/av2_bawp_compute_sums avx2/;
+
 # Resize functions.
 add_proto qw/void av2_resize_and_extend_frame/, "const YV12_BUFFER_CONFIG *src, YV12_BUFFER_CONFIG *dst, const InterpFilter filter, const int phase, const int num_planes";
 

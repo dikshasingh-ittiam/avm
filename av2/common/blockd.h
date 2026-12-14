@@ -1897,6 +1897,8 @@ typedef struct {
  * Most/all of the pointers are mere pointers to actual arrays are allocated
  * elsewhere. This is mostly for coding convenience.
  */
+struct BawpPredCache;
+
 typedef struct macroblockd {
   /**
    * \name Position of current macroblock in mi units
@@ -2316,6 +2318,12 @@ typedef struct macroblockd {
    *  Temporary buffer used for upsampled prediction.
    */
   uint16_t *tmp_upsample_pred;
+
+  /*!
+   * Per-thread encoder cache for single-reference unweighted MC and BAWP
+   * boundary sums (NULL in decoder and when BAWP is disabled).
+   */
+  struct BawpPredCache *bawp_cache;
 
   /*!
    * Enable IST for current coding block.

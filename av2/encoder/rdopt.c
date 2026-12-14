@@ -46,6 +46,7 @@
 
 #include "av2/encoder/aq_variance.h"
 #include "av2/encoder/av2_quantize.h"
+#include "av2/encoder/bawp_cache.h"
 #include "av2/common/cost.h"
 #include "av2/encoder/compound_type.h"
 #include "av2/encoder/encodeframe_utils.h"
@@ -6335,6 +6336,15 @@ static int64_t handle_inter_mode(
 
   const int bawp_mode_count =
       is_comp_pred ? 0 : get_bawp_mode_count(cm, x, mbmi, cfg);
+  if (bawp_mode_count > 0 && xd->bawp_cache != NULL) {
+    // Reconstructed boundary pixels can change across partition passes, so
+    // invalidate cached boundary sums on each handle_inter_mode() entry while
+    // retaining unweighted MC entries (which depend only on reference frames).
+    for (int plane = 0; plane < MAX_MB_PLANE; ++plane) {
+      xd->bawp_cache->num_params[plane] = 0;
+      xd->bawp_cache->next_params[plane] = 0;
+    }
+  }
   const int prec_start =
       is_pb_mv_prec_active ? MV_PRECISION_8_PEL : mbmi->max_mv_precision;
 
@@ -6505,6 +6515,10 @@ static int64_t handle_inter_mode(
       }
       if (cur_ref_set[0] == 0) continue;
 
+      const int enable_bawp_cache =
+          bawp_mode_count > 0 && xd->bawp_cache != NULL;
+      if (enable_bawp_cache) xd->bawp_cache->active = 1;
+
       compute_ref_mv_idx_masks(
           cpi, x, rd_stats, args, mask_ref_best_rd, mode_info, bsize, ref_set,
           flex_mv_cost[pb_mv_precision], bawp_mode_count, idx_mask);
@@ -6514,6 +6528,8 @@ static int64_t handle_inter_mode(
           precision_dx, precision_def, &best_precision_so_far,
           &best_precision_dx_so_far, &best_precision_rd_so_far, mode_ctx, args,
           flex_mv_cost, idx_mask);
+
+      if (enable_bawp_cache) xd->bawp_cache->active = 0;
     } else {
       compute_ref_mv_idx_masks(cpi, x, rd_stats, args, mask_ref_best_rd,
                                mode_info, bsize, ref_set,

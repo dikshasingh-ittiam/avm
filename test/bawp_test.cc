@@ -98,6 +98,102 @@ void BAWPTest::RunCheckOutput(make_bawp_func test_impl, BLOCK_SIZE bsize) {
   }
 }
 
+#if HAVE_AVX2
+TEST(BAWPSumsTest, CheckComputeSumsAVX2) {
+  libavm_test::ACMRandom rnd(libavm_test::ACMRandom::DeterministicSeed());
+  const int stride = 64;
+  uint16_t recon_buf[32 * stride];
+  uint16_t ref_buf[32 * stride];
+  const int bds[3] = { 8, 10, 12 };
+  for (int bdi = 0; bdi < 3; ++bdi) {
+    const int mask = (1 << bds[bdi]) - 1;
+    for (int i = 0; i < 32 * stride; ++i) {
+      recon_buf[i] = rnd.Rand16() & mask;
+      ref_buf[i] = rnd.Rand16() & mask;
+    }
+    const uint16_t *recon_top = recon_buf + 4;
+    const uint16_t *recon_left = recon_buf + stride + 3;
+    const uint16_t *ref_top = ref_buf + 4;
+    const uint16_t *ref_left = ref_buf + stride + 3;
+
+    for (int bw = 1; bw <= 16; ++bw) {
+      for (int bh = 1; bh <= 16; ++bh) {
+        for (int up = 0; up <= 1; ++up) {
+          for (int left = 0; left <= 1; ++left) {
+            for (int need_quad = 0; need_quad <= 1; ++need_quad) {
+              int sx_c = -1, sy_c = -1, sxx_c = -1, sxy_c = -1, cnt_c = -1;
+              int sx_a = -2, sy_a = -2, sxx_a = -2, sxy_a = -2, cnt_a = -2;
+              av2_bawp_compute_sums_c(recon_top, recon_left, stride, ref_top,
+                                      ref_left, stride, bw, bh, up, left,
+                                      need_quad, &sx_c, &sy_c, &sxx_c, &sxy_c,
+                                      &cnt_c);
+              av2_bawp_compute_sums_avx2(recon_top, recon_left, stride, ref_top,
+                                         ref_left, stride, bw, bh, up, left,
+                                         need_quad, &sx_a, &sy_a, &sxx_a,
+                                         &sxy_a, &cnt_a);
+              ASSERT_EQ(cnt_c, cnt_a);
+              ASSERT_EQ(sx_c, sx_a);
+              ASSERT_EQ(sy_c, sy_a);
+              if (need_quad) {
+                ASSERT_EQ(sxx_c, sxx_a);
+                ASSERT_EQ(sxy_c, sxy_a);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(BAWPSrcTest, CheckMakeBawpBlockSrcAVX2) {
+  libavm_test::ACMRandom rnd(libavm_test::ACMRandom::DeterministicSeed());
+  uint16_t *src = (uint16_t *)avm_memalign(
+      32, MAX_SB_SIZE * MAX_SB_SIZE * sizeof(uint16_t));
+  uint16_t *dst_c = (uint16_t *)avm_memalign(
+      32, MAX_SB_SIZE * MAX_SB_SIZE * sizeof(uint16_t));
+  uint16_t *dst_a = (uint16_t *)avm_memalign(
+      32, MAX_SB_SIZE * MAX_SB_SIZE * sizeof(uint16_t));
+  ASSERT_NE(src, nullptr);
+  ASSERT_NE(dst_c, nullptr);
+  ASSERT_NE(dst_a, nullptr);
+  for (int i = 0; i < MAX_SB_SIZE * MAX_SB_SIZE; ++i) src[i] = rnd.Rand16();
+
+  const int16_t alphas[] = { 256, 256, 256, 320, 224, -128 };
+  const int32_t betas[] = { 0, 5120, -10240, -42036, 15000, 128000 };
+  const int bds[3] = { 8, 10, 12 };
+  for (size_t bi = 0; bi < sizeof(kValidBlockSize) / sizeof(kValidBlockSize[0]);
+       ++bi) {
+    const int w = block_size_wide[kValidBlockSize[bi]];
+    const int h = block_size_high[kValidBlockSize[bi]];
+    const int src_strides[2] = { w, MAX_SB_SIZE };
+    for (int si = 0; si < 2; ++si) {
+      const int sstride = src_strides[si];
+      for (size_t ci = 0; ci < sizeof(alphas) / sizeof(alphas[0]); ++ci) {
+        for (int bdi = 0; bdi < 3; ++bdi) {
+          av2_make_bawp_block_src_c(src, sstride, dst_c, MAX_SB_SIZE,
+                                    alphas[ci], betas[ci], 8, w, h, bds[bdi]);
+          av2_make_bawp_block_src_avx2(src, sstride, dst_a, MAX_SB_SIZE,
+                                       alphas[ci], betas[ci], 8, w, h,
+                                       bds[bdi]);
+          for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+              ASSERT_EQ(dst_c[y * MAX_SB_SIZE + x], dst_a[y * MAX_SB_SIZE + x])
+                  << w << "x" << h << " alpha=" << alphas[ci]
+                  << " beta=" << betas[ci] << " bd=" << bds[bdi]
+                  << " sstride=" << sstride;
+            }
+          }
+        }
+      }
+    }
+  }
+  avm_free(src);
+  avm_free(dst_c);
+  avm_free(dst_a);
+}
+#endif  // HAVE_AVX2
+
 void BAWPTest::RunSpeedTest(make_bawp_func test_impl, BLOCK_SIZE bsize) {
   const int w = block_size_wide[bsize];
   const int h = block_size_high[bsize];

@@ -1792,6 +1792,9 @@ typedef struct ThreadData {
   // Per-thread transform search result cache, lazily allocated when
   // TX_SPEED_FEATURES::use_tx_result_cache is enabled.
   TxCache *tx_result_cache;
+  // Per-thread cache for single-reference unweighted MC and BAWP boundary
+  // sums, lazily allocated when BAWP is enabled for a frame.
+  struct BawpPredCache *bawp_cache;
   // Per-thread block-level transform RD hash record.
   MB_RD_RECORD *mb_rd_record;
   // Per-thread winner mode stats buffer (MAX_WINNER_MODE_COUNT entries).
