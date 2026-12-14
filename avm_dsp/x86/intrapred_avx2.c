@@ -21,6 +21,7 @@
 #include "avm_dsp/x86/synonyms_avx2.h"
 #include "avm_ports/bitops.h"
 #include "av2/common/reconintra.h"
+#include "av2/common/warped_motion.h"
 
 static DECLARE_ALIGNED(32, uint16_t, HighbdBaseMask[17][16]) = {
   { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
@@ -2238,3 +2239,568 @@ void av2_highbd_ibp_dr_prediction_z3_avx2(
 }
 
 #undef HIGHBD_IBP_DR_PREDICTION_AVX2
+
+extern const uint8_t ibp_weights[5][16];
+
+static AVM_FORCE_INLINE void highbd_fill_block_avx2(uint16_t *dst,
+                                                    ptrdiff_t stride,
+                                                    int block_w, int block_h,
+                                                    uint16_t fill_val) {
+  if (block_w == 4) {
+    const __m128i fill_vec = _mm_set1_epi16((int16_t)fill_val);
+    for (int row = 0; row < block_h; row += 4) {
+      _mm_storel_epi64((__m128i *)dst, fill_vec);
+      _mm_storel_epi64((__m128i *)(dst + stride), fill_vec);
+      _mm_storel_epi64((__m128i *)(dst + 2 * stride), fill_vec);
+      _mm_storel_epi64((__m128i *)(dst + 3 * stride), fill_vec);
+      dst += 4 * stride;
+    }
+  } else if (block_w == 8) {
+    const __m128i fill_vec = _mm_set1_epi16((int16_t)fill_val);
+    for (int row = 0; row < block_h; row += 4) {
+      _mm_storeu_si128((__m128i *)dst, fill_vec);
+      _mm_storeu_si128((__m128i *)(dst + stride), fill_vec);
+      _mm_storeu_si128((__m128i *)(dst + 2 * stride), fill_vec);
+      _mm_storeu_si128((__m128i *)(dst + 3 * stride), fill_vec);
+      dst += 4 * stride;
+    }
+  } else if (block_w == 16) {
+    const __m256i fill_vec = _mm256_set1_epi16((int16_t)fill_val);
+    for (int row = 0; row < block_h; row += 4) {
+      _mm256_storeu_si256((__m256i *)dst, fill_vec);
+      _mm256_storeu_si256((__m256i *)(dst + stride), fill_vec);
+      _mm256_storeu_si256((__m256i *)(dst + 2 * stride), fill_vec);
+      _mm256_storeu_si256((__m256i *)(dst + 3 * stride), fill_vec);
+      dst += 4 * stride;
+    }
+  } else if (block_w == 32) {
+    const __m256i fill_vec = _mm256_set1_epi16((int16_t)fill_val);
+    for (int row = 0; row < block_h; ++row, dst += stride) {
+      _mm256_storeu_si256((__m256i *)dst, fill_vec);
+      _mm256_storeu_si256((__m256i *)(dst + 16), fill_vec);
+    }
+  } else {
+    const __m256i fill_vec = _mm256_set1_epi16((int16_t)fill_val);
+    for (int row = 0; row < block_h; ++row, dst += stride) {
+      _mm256_storeu_si256((__m256i *)dst, fill_vec);
+      _mm256_storeu_si256((__m256i *)(dst + 16), fill_vec);
+      _mm256_storeu_si256((__m256i *)(dst + 32), fill_vec);
+      _mm256_storeu_si256((__m256i *)(dst + 48), fill_vec);
+    }
+  }
+}
+
+static AVM_FORCE_INLINE uint32_t highbd_sum_edge_avx2(const uint16_t *edge,
+                                                      int num_px) {
+  if (num_px == 4) {
+    return (uint32_t)edge[0] + edge[1] + edge[2] + edge[3];
+  }
+  if (num_px == 8) {
+    __m128i sum_128 = _mm_madd_epi16(_mm_loadu_si128((const __m128i *)edge),
+                                     _mm_set1_epi16(1));
+    sum_128 = _mm_add_epi32(sum_128, _mm_bsrli_si128(sum_128, 8));
+    sum_128 = _mm_add_epi32(sum_128, _mm_bsrli_si128(sum_128, 4));
+    return (uint32_t)_mm_cvtsi128_si32(sum_128);
+  }
+  const __m256i ones_vec = _mm256_set1_epi16(1);
+  __m256i sum_256 =
+      _mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)edge), ones_vec);
+  if (num_px >= 32) {
+    sum_256 = _mm256_add_epi32(
+        sum_256,
+        _mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)(edge + 16)),
+                          ones_vec));
+  }
+  if (num_px == 64) {
+    sum_256 = _mm256_add_epi32(
+        sum_256,
+        _mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)(edge + 32)),
+                          ones_vec));
+    sum_256 = _mm256_add_epi32(
+        sum_256,
+        _mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)(edge + 48)),
+                          ones_vec));
+  }
+  __m128i sum_128 = _mm_add_epi32(_mm256_castsi256_si128(sum_256),
+                                  _mm256_extracti128_si256(sum_256, 1));
+  sum_128 = _mm_add_epi32(sum_128, _mm_bsrli_si128(sum_128, 8));
+  sum_128 = _mm_add_epi32(sum_128, _mm_bsrli_si128(sum_128, 4));
+  return (uint32_t)_mm_cvtsi128_si32(sum_128);
+}
+
+static AVM_FORCE_INLINE void highbd_v_predictor_avx2(uint16_t *dst,
+                                                     ptrdiff_t stride,
+                                                     int block_w, int block_h,
+                                                     const uint16_t *above) {
+  if (block_w == 4) {
+    const __m128i above_vec = _mm_loadl_epi64((const __m128i *)above);
+    for (int row = 0; row < block_h; row += 4) {
+      _mm_storel_epi64((__m128i *)dst, above_vec);
+      _mm_storel_epi64((__m128i *)(dst + stride), above_vec);
+      _mm_storel_epi64((__m128i *)(dst + 2 * stride), above_vec);
+      _mm_storel_epi64((__m128i *)(dst + 3 * stride), above_vec);
+      dst += 4 * stride;
+    }
+  } else if (block_w == 8) {
+    const __m128i above_vec = _mm_loadu_si128((const __m128i *)above);
+    for (int row = 0; row < block_h; row += 4) {
+      _mm_storeu_si128((__m128i *)dst, above_vec);
+      _mm_storeu_si128((__m128i *)(dst + stride), above_vec);
+      _mm_storeu_si128((__m128i *)(dst + 2 * stride), above_vec);
+      _mm_storeu_si128((__m128i *)(dst + 3 * stride), above_vec);
+      dst += 4 * stride;
+    }
+  } else if (block_w == 16) {
+    const __m256i above_vec = _mm256_loadu_si256((const __m256i *)above);
+    for (int row = 0; row < block_h; row += 4) {
+      _mm256_storeu_si256((__m256i *)dst, above_vec);
+      _mm256_storeu_si256((__m256i *)(dst + stride), above_vec);
+      _mm256_storeu_si256((__m256i *)(dst + 2 * stride), above_vec);
+      _mm256_storeu_si256((__m256i *)(dst + 3 * stride), above_vec);
+      dst += 4 * stride;
+    }
+  } else if (block_w == 32) {
+    const __m256i above_vec0 = _mm256_loadu_si256((const __m256i *)above);
+    const __m256i above_vec1 =
+        _mm256_loadu_si256((const __m256i *)(above + 16));
+    for (int row = 0; row < block_h; ++row, dst += stride) {
+      _mm256_storeu_si256((__m256i *)dst, above_vec0);
+      _mm256_storeu_si256((__m256i *)(dst + 16), above_vec1);
+    }
+  } else {
+    const __m256i above_vec0 = _mm256_loadu_si256((const __m256i *)above);
+    const __m256i above_vec1 =
+        _mm256_loadu_si256((const __m256i *)(above + 16));
+    const __m256i above_vec2 =
+        _mm256_loadu_si256((const __m256i *)(above + 32));
+    const __m256i above_vec3 =
+        _mm256_loadu_si256((const __m256i *)(above + 48));
+    for (int row = 0; row < block_h; ++row, dst += stride) {
+      _mm256_storeu_si256((__m256i *)dst, above_vec0);
+      _mm256_storeu_si256((__m256i *)(dst + 16), above_vec1);
+      _mm256_storeu_si256((__m256i *)(dst + 32), above_vec2);
+      _mm256_storeu_si256((__m256i *)(dst + 48), above_vec3);
+    }
+  }
+}
+
+static AVM_FORCE_INLINE void highbd_h_predictor_avx2(uint16_t *dst,
+                                                     ptrdiff_t stride,
+                                                     int block_w, int block_h,
+                                                     const uint16_t *left) {
+  if (block_w == 4) {
+    for (int row = 0; row < block_h; row += 2, dst += 2 * stride) {
+      _mm_storel_epi64((__m128i *)dst, _mm_set1_epi16((int16_t)left[row]));
+      _mm_storel_epi64((__m128i *)(dst + stride),
+                       _mm_set1_epi16((int16_t)left[row + 1]));
+    }
+  } else if (block_w == 8) {
+    for (int row = 0; row < block_h; row += 2, dst += 2 * stride) {
+      _mm_storeu_si128((__m128i *)dst, _mm_set1_epi16((int16_t)left[row]));
+      _mm_storeu_si128((__m128i *)(dst + stride),
+                       _mm_set1_epi16((int16_t)left[row + 1]));
+    }
+  } else if (block_w == 16) {
+    for (int row = 0; row < block_h; ++row, dst += stride) {
+      _mm256_storeu_si256((__m256i *)dst,
+                          _mm256_set1_epi16((int16_t)left[row]));
+    }
+  } else if (block_w == 32) {
+    for (int row = 0; row < block_h; ++row, dst += stride) {
+      const __m256i left_vec = _mm256_set1_epi16((int16_t)left[row]);
+      _mm256_storeu_si256((__m256i *)dst, left_vec);
+      _mm256_storeu_si256((__m256i *)(dst + 16), left_vec);
+    }
+  } else {
+    for (int row = 0; row < block_h; ++row, dst += stride) {
+      const __m256i left_vec = _mm256_set1_epi16((int16_t)left[row]);
+      _mm256_storeu_si256((__m256i *)dst, left_vec);
+      _mm256_storeu_si256((__m256i *)(dst + 16), left_vec);
+      _mm256_storeu_si256((__m256i *)(dst + 32), left_vec);
+      _mm256_storeu_si256((__m256i *)(dst + 48), left_vec);
+    }
+  }
+}
+
+static AVM_FORCE_INLINE __m256i highbd_paeth_select_16_avx2(
+    __m256i top_vec, __m256i top_left_vec, __m256i top_minus_tl,
+    __m256i dist_left, __m256i left_vec, __m256i left_minus_tl,
+    __m256i dist_top) {
+  const __m256i dist_top_left =
+      _mm256_abs_epi16(_mm256_add_epi16(top_minus_tl, left_minus_tl));
+  const __m256i nearest_top_or_tl = _mm256_blendv_epi8(
+      top_vec, top_left_vec, _mm256_cmpgt_epi16(dist_top, dist_top_left));
+  return _mm256_blendv_epi8(
+      left_vec, nearest_top_or_tl,
+      _mm256_cmpgt_epi16(dist_left, _mm256_min_epi16(dist_top, dist_top_left)));
+}
+
+static AVM_FORCE_INLINE void highbd_paeth_predictor_avx2(
+    uint16_t *dst, ptrdiff_t stride, int block_w, int block_h,
+    const uint16_t *above, const uint16_t *left) {
+  const int top_left_scalar = (int)above[-1];
+  if (block_w <= 8) {
+    const __m128i top_left_vec = _mm_set1_epi16((int16_t)top_left_scalar);
+    const __m128i top_vec = (block_w == 4)
+                                ? _mm_loadl_epi64((const __m128i *)above)
+                                : _mm_loadu_si128((const __m128i *)above);
+    const __m128i top_minus_tl = _mm_sub_epi16(top_vec, top_left_vec);
+    const __m128i dist_left = _mm_abs_epi16(top_minus_tl);
+    for (int row = 0; row < block_h; ++row, dst += stride) {
+      const int left_scalar = (int)left[row];
+      const int left_minus_tl_scalar = left_scalar - top_left_scalar;
+      const __m128i left_vec = _mm_set1_epi16((int16_t)left_scalar);
+      const __m128i left_minus_tl =
+          _mm_set1_epi16((int16_t)left_minus_tl_scalar);
+      const __m128i dist_top = _mm_set1_epi16(
+          (int16_t)(left_minus_tl_scalar < 0 ? -left_minus_tl_scalar
+                                             : left_minus_tl_scalar));
+      const __m128i dist_top_left =
+          _mm_abs_epi16(_mm_add_epi16(top_minus_tl, left_minus_tl));
+      const __m128i nearest_top_or_tl = _mm_blendv_epi8(
+          top_vec, top_left_vec, _mm_cmpgt_epi16(dist_top, dist_top_left));
+      const __m128i pred_row = _mm_blendv_epi8(
+          left_vec, nearest_top_or_tl,
+          _mm_cmpgt_epi16(dist_left, _mm_min_epi16(dist_top, dist_top_left)));
+      if (block_w == 4) {
+        _mm_storel_epi64((__m128i *)dst, pred_row);
+      } else {
+        _mm_storeu_si128((__m128i *)dst, pred_row);
+      }
+    }
+    return;
+  }
+
+  const __m256i top_left_vec = _mm256_set1_epi16((int16_t)top_left_scalar);
+  __m256i top_vec[4], top_minus_tl[4], dist_left[4];
+  const int num_chunks = block_w >> 4;
+  for (int chunk = 0; chunk < num_chunks; ++chunk) {
+    top_vec[chunk] = _mm256_loadu_si256((const __m256i *)(above + 16 * chunk));
+    top_minus_tl[chunk] = _mm256_sub_epi16(top_vec[chunk], top_left_vec);
+    dist_left[chunk] = _mm256_abs_epi16(top_minus_tl[chunk]);
+  }
+  for (int row = 0; row < block_h; ++row, dst += stride) {
+    const int left_scalar = (int)left[row];
+    const int left_minus_tl_scalar = left_scalar - top_left_scalar;
+    const __m256i left_vec = _mm256_set1_epi16((int16_t)left_scalar);
+    const __m256i left_minus_tl =
+        _mm256_set1_epi16((int16_t)left_minus_tl_scalar);
+    const __m256i dist_top = _mm256_set1_epi16(
+        (int16_t)(left_minus_tl_scalar < 0 ? -left_minus_tl_scalar
+                                           : left_minus_tl_scalar));
+    for (int chunk = 0; chunk < num_chunks; ++chunk) {
+      _mm256_storeu_si256(
+          (__m256i *)(dst + 16 * chunk),
+          highbd_paeth_select_16_avx2(top_vec[chunk], top_left_vec,
+                                      top_minus_tl[chunk], dist_left[chunk],
+                                      left_vec, left_minus_tl, dist_top));
+    }
+  }
+}
+
+static AVM_FORCE_INLINE void highbd_ibp_blend_8_sse41(uint16_t *dst,
+                                                      __m128i ref_vec,
+                                                      __m128i weight_pairs_lo,
+                                                      __m128i weight_pairs_hi) {
+  const __m128i dst_vec = _mm_loadu_si128((const __m128i *)dst);
+  const __m128i blended_lo = highbd_ibp_blend_4_avx2(
+      _mm_unpacklo_epi16(dst_vec, ref_vec), weight_pairs_lo);
+  const __m128i blended_hi = highbd_ibp_blend_4_avx2(
+      _mm_unpackhi_epi16(dst_vec, ref_vec), weight_pairs_hi);
+  _mm_storeu_si128((__m128i *)dst, _mm_packus_epi32(blended_lo, blended_hi));
+}
+
+static AVM_FORCE_INLINE void highbd_ibp_dc_blend_left_avx2(
+    uint16_t *dst, ptrdiff_t stride, const uint16_t *left, int block_w,
+    int row_start, int block_h) {
+  const uint8_t *col_weights = ibp_weights[get_msb(block_w) - 2];
+  if (block_w == 4) {
+    const int dst_weight = col_weights[0];
+    const int left_weight = IBP_WEIGHT_REF - dst_weight;
+    for (int row = row_start; row < block_h; ++row, dst += stride) {
+      dst[0] = (uint16_t)ROUND_POWER_OF_TWO(
+          left[row] * left_weight + dst[0] * dst_weight, IBP_WEIGHT_SHIFT);
+    }
+  } else if (block_w == 8) {
+    const __m128i weight_pairs = _mm_setr_epi16(
+        col_weights[0], IBP_WEIGHT_REF - col_weights[0], col_weights[1],
+        IBP_WEIGHT_REF - col_weights[1], 0, 0, 0, 0);
+    for (int row = row_start; row < block_h; ++row, dst += stride) {
+      const __m128i dst_pixels = xx_loadl_32(dst);
+      const __m128i left_pixel_vec = _mm_set1_epi16((int16_t)left[row]);
+      const __m128i blended_32 = highbd_ibp_blend_4_avx2(
+          _mm_unpacklo_epi16(dst_pixels, left_pixel_vec), weight_pairs);
+      xx_storel_32(dst, _mm_packus_epi32(blended_32, blended_32));
+    }
+  } else if (block_w == 16) {
+    const __m128i weight_pairs =
+        _mm256_castsi256_si128(highbd_ibp_weight_pairs_avx2(
+            _mm256_setr_epi32(col_weights[0], col_weights[1], col_weights[2],
+                              col_weights[3], 0, 0, 0, 0)));
+    for (int row = row_start; row < block_h; ++row, dst += stride) {
+      const __m128i dst_pixels = _mm_loadl_epi64((const __m128i *)dst);
+      const __m128i left_pixel_vec = _mm_set1_epi16((int16_t)left[row]);
+      const __m128i blended_32 = highbd_ibp_blend_4_avx2(
+          _mm_unpacklo_epi16(dst_pixels, left_pixel_vec), weight_pairs);
+      _mm_storel_epi64((__m128i *)dst,
+                       _mm_packus_epi32(blended_32, blended_32));
+    }
+  } else if (block_w == 32) {
+    const __m256i weight_pairs = highbd_ibp_weight_pairs_avx2(_mm256_setr_epi32(
+        col_weights[0], col_weights[1], col_weights[2], col_weights[3],
+        col_weights[4], col_weights[5], col_weights[6], col_weights[7]));
+    const __m128i weight_pairs_lo = _mm256_castsi256_si128(weight_pairs);
+    const __m128i weight_pairs_hi = _mm256_extracti128_si256(weight_pairs, 1);
+    for (int row = row_start; row < block_h; ++row, dst += stride) {
+      highbd_ibp_blend_8_sse41(dst, _mm_set1_epi16((int16_t)left[row]),
+                               weight_pairs_lo, weight_pairs_hi);
+    }
+  } else {
+    const __m256i weight_pairs_lo =
+        highbd_ibp_weight_pairs_avx2(_mm256_setr_epi32(
+            col_weights[0], col_weights[1], col_weights[2], col_weights[3],
+            col_weights[8], col_weights[9], col_weights[10], col_weights[11]));
+    const __m256i weight_pairs_hi = highbd_ibp_weight_pairs_avx2(
+        _mm256_setr_epi32(col_weights[4], col_weights[5], col_weights[6],
+                          col_weights[7], col_weights[12], col_weights[13],
+                          col_weights[14], col_weights[15]));
+    const __m256i round_const = _mm256_set1_epi32(1 << (IBP_WEIGHT_SHIFT - 1));
+    for (int row = row_start; row < block_h; ++row, dst += stride) {
+      const __m256i dst_pixels = _mm256_loadu_si256((const __m256i *)dst);
+      const __m256i left_pixel_vec = _mm256_set1_epi16((int16_t)left[row]);
+      __m256i blended_lo = _mm256_madd_epi16(
+          _mm256_unpacklo_epi16(dst_pixels, left_pixel_vec), weight_pairs_lo);
+      __m256i blended_hi = _mm256_madd_epi16(
+          _mm256_unpackhi_epi16(dst_pixels, left_pixel_vec), weight_pairs_hi);
+      blended_lo = _mm256_srai_epi32(_mm256_add_epi32(blended_lo, round_const),
+                                     IBP_WEIGHT_SHIFT);
+      blended_hi = _mm256_srai_epi32(_mm256_add_epi32(blended_hi, round_const),
+                                     IBP_WEIGHT_SHIFT);
+      _mm256_storeu_si256((__m256i *)dst,
+                          _mm256_packus_epi32(blended_lo, blended_hi));
+    }
+  }
+}
+
+static AVM_FORCE_INLINE void highbd_ibp_dc_blend_top_avx2(
+    uint16_t *dst, ptrdiff_t stride, const uint16_t *above, int block_w,
+    int block_h, int col_start) {
+  const int num_blend_rows = block_h >> 2;
+  const uint8_t *row_weights = ibp_weights[get_msb(block_h) - 2];
+  if (block_w == 4) {
+    const __m128i above_pixels = _mm_loadl_epi64((const __m128i *)above);
+    for (int row = 0; row < num_blend_rows; ++row, dst += stride) {
+      const int dst_weight = row_weights[row];
+      const __m128i weight_pairs =
+          _mm_set1_epi32(dst_weight | ((IBP_WEIGHT_REF - dst_weight) << 16));
+      const __m128i dst_pixels = _mm_loadl_epi64((const __m128i *)dst);
+      __m128i blended_row = _mm_packus_epi32(
+          highbd_ibp_blend_4_avx2(_mm_unpacklo_epi16(dst_pixels, above_pixels),
+                                  weight_pairs),
+          dst_pixels);
+      if (col_start) blended_row = _mm_blend_epi16(blended_row, dst_pixels, 1);
+      _mm_storel_epi64((__m128i *)dst, blended_row);
+    }
+  } else if (block_w == 8) {
+    const __m128i above_pixels = _mm_loadu_si128((const __m128i *)above);
+    for (int row = 0; row < num_blend_rows; ++row, dst += stride) {
+      const int dst_weight = row_weights[row];
+      const __m128i weight_pairs =
+          _mm_set1_epi32(dst_weight | ((IBP_WEIGHT_REF - dst_weight) << 16));
+      const __m128i dst_pixels = _mm_loadu_si128((const __m128i *)dst);
+      const __m128i blended_lo = highbd_ibp_blend_4_avx2(
+          _mm_unpacklo_epi16(dst_pixels, above_pixels), weight_pairs);
+      const __m128i blended_hi = highbd_ibp_blend_4_avx2(
+          _mm_unpackhi_epi16(dst_pixels, above_pixels), weight_pairs);
+      __m128i blended_row = _mm_packus_epi32(blended_lo, blended_hi);
+      if (col_start) blended_row = _mm_blend_epi16(blended_row, dst_pixels, 3);
+      _mm_storeu_si128((__m128i *)dst, blended_row);
+    }
+  } else if (block_w == 16) {
+    if (col_start == 0) {
+      for (int row = 0; row < num_blend_rows; ++row, dst += stride) {
+        const int dst_weight = row_weights[row];
+        const __m256i weight_pairs = _mm256_set1_epi32(
+            dst_weight | ((IBP_WEIGHT_REF - dst_weight) << 16));
+        highbd_ibp_blend_16_avx2(dst, above, weight_pairs, weight_pairs);
+      }
+    } else {
+      const __m128i above_cols_4_7 =
+          _mm_loadl_epi64((const __m128i *)(above + 4));
+      const __m128i above_cols_8_15 =
+          _mm_loadu_si128((const __m128i *)(above + 8));
+      for (int row = 0; row < num_blend_rows; ++row, dst += stride) {
+        const int dst_weight = row_weights[row];
+        const __m128i weight_pairs =
+            _mm_set1_epi32(dst_weight | ((IBP_WEIGHT_REF - dst_weight) << 16));
+        const __m128i dst_cols_4_7 =
+            _mm_loadl_epi64((const __m128i *)(dst + 4));
+        const __m128i blended_cols_4_7 = highbd_ibp_blend_4_avx2(
+            _mm_unpacklo_epi16(dst_cols_4_7, above_cols_4_7), weight_pairs);
+        _mm_storel_epi64((__m128i *)(dst + 4),
+                         _mm_packus_epi32(blended_cols_4_7, blended_cols_4_7));
+        highbd_ibp_blend_8_sse41(dst + 8, above_cols_8_15, weight_pairs,
+                                 weight_pairs);
+      }
+    }
+  } else if (block_w == 32) {
+    if (col_start == 0) {
+      for (int row = 0; row < num_blend_rows; ++row, dst += stride) {
+        const int dst_weight = row_weights[row];
+        const __m256i weight_pairs = _mm256_set1_epi32(
+            dst_weight | ((IBP_WEIGHT_REF - dst_weight) << 16));
+        highbd_ibp_blend_16_avx2(dst, above, weight_pairs, weight_pairs);
+        highbd_ibp_blend_16_avx2(dst + 16, above + 16, weight_pairs,
+                                 weight_pairs);
+      }
+    } else {
+      const __m128i above_cols_8_15 =
+          _mm_loadu_si128((const __m128i *)(above + 8));
+      for (int row = 0; row < num_blend_rows; ++row, dst += stride) {
+        const int dst_weight = row_weights[row];
+        const int32_t packed_weight_pair =
+            dst_weight | ((IBP_WEIGHT_REF - dst_weight) << 16);
+        const __m128i weight_pairs_128 = _mm_set1_epi32(packed_weight_pair);
+        const __m256i weight_pairs_256 = _mm256_set1_epi32(packed_weight_pair);
+        highbd_ibp_blend_8_sse41(dst + 8, above_cols_8_15, weight_pairs_128,
+                                 weight_pairs_128);
+        highbd_ibp_blend_16_avx2(dst + 16, above + 16, weight_pairs_256,
+                                 weight_pairs_256);
+      }
+    }
+  } else {
+    for (int row = 0; row < num_blend_rows; ++row, dst += stride) {
+      const int dst_weight = row_weights[row];
+      const __m256i weight_pairs =
+          _mm256_set1_epi32(dst_weight | ((IBP_WEIGHT_REF - dst_weight) << 16));
+      highbd_ibp_blend_16_avx2(dst, above, weight_pairs, weight_pairs);
+      highbd_ibp_blend_16_avx2(dst + 16, above + 16, weight_pairs,
+                               weight_pairs);
+      highbd_ibp_blend_16_avx2(dst + 32, above + 32, weight_pairs,
+                               weight_pairs);
+      highbd_ibp_blend_16_avx2(dst + 48, above + 48, weight_pairs,
+                               weight_pairs);
+    }
+  }
+}
+
+#define DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(w, h)                            \
+  void avm_highbd_v_predictor_##w##x##h##_avx2(                              \
+      uint16_t *dst, ptrdiff_t stride, const uint16_t *above,                \
+      const uint16_t *left, int bd) {                                        \
+    (void)left;                                                              \
+    (void)bd;                                                                \
+    highbd_v_predictor_avx2(dst, stride, w, h, above);                       \
+  }                                                                          \
+  void avm_highbd_h_predictor_##w##x##h##_avx2(                              \
+      uint16_t *dst, ptrdiff_t stride, const uint16_t *above,                \
+      const uint16_t *left, int bd) {                                        \
+    (void)above;                                                             \
+    (void)bd;                                                                \
+    highbd_h_predictor_avx2(dst, stride, w, h, left);                        \
+  }                                                                          \
+  void avm_highbd_paeth_predictor_##w##x##h##_avx2(                          \
+      uint16_t *dst, ptrdiff_t stride, const uint16_t *above,                \
+      const uint16_t *left, int bd) {                                        \
+    (void)bd;                                                                \
+    highbd_paeth_predictor_avx2(dst, stride, w, h, above, left);             \
+  }                                                                          \
+  void avm_highbd_dc_128_predictor_##w##x##h##_avx2(                         \
+      uint16_t *dst, ptrdiff_t stride, const uint16_t *above,                \
+      const uint16_t *left, int bd) {                                        \
+    (void)above;                                                             \
+    (void)left;                                                              \
+    highbd_fill_block_avx2(dst, stride, w, h, (uint16_t)(128 << (bd - 8)));  \
+  }                                                                          \
+  void avm_highbd_dc_top_predictor_##w##x##h##_avx2(                         \
+      uint16_t *dst, ptrdiff_t stride, const uint16_t *above,                \
+      const uint16_t *left, int bd) {                                        \
+    (void)left;                                                              \
+    (void)bd;                                                                \
+    const uint32_t edge_sum = highbd_sum_edge_avx2(above, w);                \
+    const uint16_t dc_val = (uint16_t)((edge_sum + ((w) >> 1)) / (w));       \
+    highbd_fill_block_avx2(dst, stride, w, h, dc_val);                       \
+  }                                                                          \
+  void avm_highbd_dc_left_predictor_##w##x##h##_avx2(                        \
+      uint16_t *dst, ptrdiff_t stride, const uint16_t *above,                \
+      const uint16_t *left, int bd) {                                        \
+    (void)above;                                                             \
+    (void)bd;                                                                \
+    const uint32_t edge_sum = highbd_sum_edge_avx2(left, h);                 \
+    const uint16_t dc_val = (uint16_t)((edge_sum + ((h) >> 1)) / (h));       \
+    highbd_fill_block_avx2(dst, stride, w, h, dc_val);                       \
+  }                                                                          \
+  void avm_highbd_dc_predictor_##w##x##h##_avx2(                             \
+      uint16_t *dst, ptrdiff_t stride, const uint16_t *above,                \
+      const uint16_t *left, int bd) {                                        \
+    const uint32_t edge_sum =                                                \
+        highbd_sum_edge_avx2(above, w) + highbd_sum_edge_avx2(left, h);      \
+    uint16_t dc_val;                                                         \
+    if ((w) == (h)) {                                                        \
+      (void)bd;                                                              \
+      const uint32_t num_edge_px = (w) + (h);                                \
+      dc_val = (uint16_t)((edge_sum + (num_edge_px >> 1)) / num_edge_px);    \
+    } else {                                                                 \
+      int16_t inv_count_shift = 0;                                           \
+      const uint32_t inv_count_scale =                                       \
+          (uint16_t)resolve_divisor_32((w) + (h), &inv_count_shift);         \
+      const uint32_t round_offset = (1u << inv_count_shift) >> 1;            \
+      dc_val = clip_pixel_highbd(                                            \
+          (int)((edge_sum * inv_count_scale + round_offset) >>               \
+                inv_count_shift),                                            \
+          bd);                                                               \
+    }                                                                        \
+    highbd_fill_block_avx2(dst, stride, w, h, dc_val);                       \
+  }                                                                          \
+  void avm_highbd_ibp_dc_left_predictor_##w##x##h##_avx2(                    \
+      uint16_t *dst, ptrdiff_t stride, const uint16_t *above,                \
+      const uint16_t *left, int bd) {                                        \
+    (void)above;                                                             \
+    (void)bd;                                                                \
+    highbd_ibp_dc_blend_left_avx2(dst, stride, left, w, 0, h);               \
+  }                                                                          \
+  void avm_highbd_ibp_dc_top_predictor_##w##x##h##_avx2(                     \
+      uint16_t *dst, ptrdiff_t stride, const uint16_t *above,                \
+      const uint16_t *left, int bd) {                                        \
+    (void)left;                                                              \
+    (void)bd;                                                                \
+    highbd_ibp_dc_blend_top_avx2(dst, stride, above, w, h, 0);               \
+  }                                                                          \
+  void avm_highbd_ibp_dc_predictor_##w##x##h##_avx2(                         \
+      uint16_t *dst, ptrdiff_t stride, const uint16_t *above,                \
+      const uint16_t *left, int bd) {                                        \
+    (void)bd;                                                                \
+    const int row_start = ((w) >= (h)) ? ((h) >> 2) : 0;                     \
+    const int col_start = ((w) >= (h)) ? 0 : ((w) >> 2);                     \
+    highbd_ibp_dc_blend_top_avx2(dst, stride, above, w, h, col_start);       \
+    highbd_ibp_dc_blend_left_avx2(dst + row_start * stride, stride, left, w, \
+                                  row_start, h);                             \
+  }
+
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(4, 4)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(4, 8)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(4, 16)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(4, 32)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(4, 64)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(8, 4)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(8, 8)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(8, 16)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(8, 32)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(8, 64)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(16, 4)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(16, 8)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(16, 16)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(16, 32)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(16, 64)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(32, 4)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(32, 8)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(32, 16)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(32, 32)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(32, 64)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(64, 4)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(64, 8)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(64, 16)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(64, 32)
+DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2(64, 64)
+
+#undef DEFINE_HIGHBD_INTRA_PREDICTORS_AVX2
