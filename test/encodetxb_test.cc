@@ -204,6 +204,10 @@ TEST_P(EncodeTxbTest, DISABLED_SpeedTestGetNzMapContexts) {
 INSTANTIATE_TEST_SUITE_P(SSE2, EncodeTxbTest,
                          ::testing::Values(av2_get_nz_map_contexts_sse2));
 #endif
+#if HAVE_AVX2
+INSTANTIATE_TEST_SUITE_P(AVX2, EncodeTxbTest,
+                         ::testing::Values(av2_get_nz_map_contexts_avx2));
+#endif
 
 typedef void (*av2_txb_init_levels_func)(const tran_low_t *const coeff,
                                          const int width, const int height,
