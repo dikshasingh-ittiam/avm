@@ -52,6 +52,7 @@
 #include "av2/encoder/aq_complexity.h"
 #include "av2/encoder/aq_cyclicrefresh.h"
 #include "av2/encoder/aq_variance.h"
+#include "av2/encoder/bawp_cache.h"
 #include "av2/encoder/global_motion_facade.h"
 #include "av2/encoder/encodeframe.h"
 #include "av2/encoder/encodeframe_utils.h"
@@ -2865,6 +2866,19 @@ static AVM_INLINE void encode_frame_internal(AV2_COMP *cpi) {
     x->txfm_search_info.tx_result_cache = td->tx_result_cache;
   } else {
     x->txfm_search_info.tx_result_cache = NULL;
+  }
+
+  if (cm->features.enable_bawp) {
+    if (td->bawp_cache == NULL) {
+      CHECK_MEM_ERROR(cm, td->bawp_cache,
+                      (BawpPredCache *)avm_memalign(32, sizeof(*td->bawp_cache)));
+      memset(td->bawp_cache, 0, sizeof(*td->bawp_cache));
+    }
+    td->bawp_cache->active = 0;
+    av2_bawp_cache_reset(td->bawp_cache);
+    x->e_mbd.bawp_cache = td->bawp_cache;
+  } else {
+    x->e_mbd.bawp_cache = NULL;
   }
 
   enc_row_mt->sync_read_ptr = av2_row_mt_sync_read_dummy;

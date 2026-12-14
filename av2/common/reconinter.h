@@ -1349,6 +1349,10 @@ bool av2_build_morph_pred(const AV2_COMMON *const cm, MACROBLOCKD *const xd,
                           const BLOCK_SIZE bsize, const int mi_row,
                           const int mi_col);
 
+void av2_bawp_finalize_params(const AV2_COMMON *cm, MB_MODE_INFO *mbmi, int ref,
+                              int plane, int sum_x, int sum_y, int sum_xx,
+                              int sum_xy, int count);
+
 static AVM_INLINE bool is_subblock_outside(int x, int y, int mi_cols,
                                            int mi_rows, int build_for_decode) {
   if (!build_for_decode) return 0;

@@ -19,6 +19,7 @@
 #include "av2/common/tip.h"
 #include "av2/common/warped_motion.h"
 
+#include "av2/encoder/bawp_cache.h"
 #include "av2/encoder/encodeframe.h"
 #include "av2/encoder/encodeframe_utils.h"
 #include "av2/encoder/encoder.h"
@@ -1023,6 +1024,21 @@ static AVM_INLINE void prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
       } else {
         thread_data->td->mb.txfm_search_info.tx_result_cache = NULL;
       }
+      if (cm->features.enable_bawp) {
+        if (thread_data->td->bawp_cache == NULL) {
+          CHECK_MEM_ERROR(
+              cm, thread_data->td->bawp_cache,
+              (BawpPredCache *)avm_memalign(32,
+                                            sizeof(*thread_data->td->bawp_cache)));
+          memset(thread_data->td->bawp_cache, 0,
+                 sizeof(*thread_data->td->bawp_cache));
+        }
+        thread_data->td->bawp_cache->active = 0;
+        av2_bawp_cache_reset(thread_data->td->bawp_cache);
+        thread_data->td->mb.e_mbd.bawp_cache = thread_data->td->bawp_cache;
+      } else {
+        thread_data->td->mb.e_mbd.bawp_cache = NULL;
+      }
       thread_data->td->mb.palette_buffer = thread_data->td->palette_buffer;
       thread_data->td->mb.comp_rd_buffer = thread_data->td->comp_rd_buffer;
       thread_data->td->mb.tmp_conv_dst = thread_data->td->tmp_conv_dst;
@@ -1089,6 +1105,7 @@ static AVM_INLINE void fp_prepare_enc_workers(AV2_COMP *cpi, AVxWorkerHook hook,
       thread_data->td->mb.winner_mode_stats = NULL;
       thread_data->td->mb.txfm_search_info.mb_rd_record = NULL;
       thread_data->td->mb.txfm_search_info.tx_result_cache = NULL;
+      thread_data->td->mb.e_mbd.bawp_cache = NULL;
       thread_data->td->mb.upsample_pred = thread_data->td->upsample_pred;
       thread_data->td->mb.cctx_scratch = thread_data->td->cctx_scratch;
       thread_data->td->mb.cctx_recon = thread_data->td->cctx_recon;
@@ -1543,6 +1560,7 @@ static AVM_INLINE void prepare_tpl_workers(AV2_COMP *cpi, AVxWorkerHook hook,
       thread_data->td->mb.winner_mode_stats = NULL;
       thread_data->td->mb.txfm_search_info.mb_rd_record = NULL;
       thread_data->td->mb.txfm_search_info.tx_result_cache = NULL;
+      thread_data->td->mb.e_mbd.bawp_cache = NULL;
       thread_data->td->mb.upsample_pred = thread_data->td->upsample_pred;
       thread_data->td->mb.cctx_scratch = thread_data->td->cctx_scratch;
       thread_data->td->mb.cctx_recon = thread_data->td->cctx_recon;

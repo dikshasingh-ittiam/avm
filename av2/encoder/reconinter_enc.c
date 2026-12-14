@@ -26,6 +26,7 @@
 #include "av2/common/mvref_common.h"
 #include "av2/common/reconinter.h"
 #include "av2/common/reconintra.h"
+#include "av2/encoder/bawp_cache.h"
 #include "av2/encoder/reconinter_enc.h"
 
 void av2_enc_calc_subpel_params(const MV *const src_mv,
@@ -154,6 +155,185 @@ void enc_build_inter_predictors(const AV2_COMMON *cm, MACROBLOCKD *xd,
                              tip_unit_hooks);
 }
 
+static int build_inter_predictor_plane_cached(
+    const AV2_COMMON *cm, MACROBLOCKD *xd, int plane, MB_MODE_INFO *mbmi,
+    const BUFFER_SET *ctx, int mi_x, int mi_y,
+    const TipUnitHooks *tip_unit_hooks, BawpPredCache *cache) {
+  if (plane && mbmi->sb_type[PLANE_TYPE_UV] != mbmi->chroma_ref_info.bsize_base)
+    return 0;
+
+  struct macroblockd_plane *const pd = &xd->plane[plane];
+  const int bw = pd->width;
+  const int bh = pd->height;
+  const int slot_pels = (bw * bh + 15) & ~15;
+  const int pool_pels =
+      (plane == 0) ? BAWP_MC_POOL_PELS_Y : BAWP_MC_POOL_PELS_UV;
+  if (slot_pels <= 0 || slot_pels > pool_pels) return 0;
+
+  const int max_slots_cap =
+      (plane == 0) ? BAWP_MC_MAX_SLOTS_Y : BAWP_MC_MAX_SLOTS_UV;
+  const int max_slots = AVMMIN(max_slots_cap, pool_pels / slot_pels);
+  if (max_slots <= 0) return 0;
+
+  BawpMcCacheEntry *const entries =
+      (plane == 0) ? cache->mc_y : ((plane == 1) ? cache->mc_u : cache->mc_v);
+  uint16_t *const pool =
+      (plane == 0) ? cache->pool_y
+                   : ((plane == 1) ? cache->pool_u : cache->pool_v);
+
+  const MV_DATA_TYPE mv_int = mbmi->mv[0].as_int;
+  const int interp_fltr = mbmi->interp_fltr;
+  const uint16_t *const pre_buf = pd->pre[0].buf;
+  const int pre_stride = pd->pre[0].stride;
+
+  const uint16_t *cached_mc = NULL;
+  const int num_mc = cache->num_mc[plane];
+  for (int i = 0; i < num_mc; ++i) {
+    const BawpMcCacheEntry *const e = &entries[i];
+    if (e->mv_int == mv_int && e->interp_fltr == interp_fltr && e->bw == bw &&
+        e->bh == bh && e->pre_buf == pre_buf && e->pre_stride == pre_stride) {
+      cached_mc = e->buf;
+      break;
+    }
+  }
+
+  uint16_t *const orig_dst_buf = pd->dst.buf;
+  const int orig_dst_stride = pd->dst.stride;
+
+  if (cached_mc == NULL) {
+    const int idx = cache->next_mc[plane];
+    cache->next_mc[plane] = (idx + 1 < max_slots) ? (idx + 1) : 0;
+    if (cache->num_mc[plane] < max_slots) cache->num_mc[plane]++;
+
+    uint16_t *const slot_buf = pool + (size_t)idx * slot_pels;
+    const uint8_t saved_bawp0 = mbmi->bawp_flag[0];
+    mbmi->bawp_flag[0] = 0;
+    pd->dst.buf = slot_buf;
+    pd->dst.stride = bw;
+    enc_build_inter_predictors(cm, xd, plane, mbmi, ctx, 0, bw, bh, mi_x, mi_y,
+                               tip_unit_hooks);
+    pd->dst.buf = orig_dst_buf;
+    pd->dst.stride = orig_dst_stride;
+    mbmi->bawp_flag[0] = saved_bawp0;
+
+    BawpMcCacheEntry *const e = &entries[idx];
+    e->mv_int = mv_int;
+    e->interp_fltr = interp_fltr;
+    e->bw = bw;
+    e->bh = bh;
+    e->pre_buf = pre_buf;
+    e->pre_stride = pre_stride;
+    e->buf = slot_buf;
+    cached_mc = slot_buf;
+  }
+
+  const int do_bawp =
+      (mbmi->bawp_flag[0] > 0) && (plane == 0 || mbmi->bawp_flag[1]);
+  if (!do_bawp) {
+    for (int r = 0; r < bh; ++r) {
+      memcpy(orig_dst_buf + r * orig_dst_stride, cached_mc + r * bw,
+             (size_t)bw * sizeof(uint16_t));
+    }
+    return 1;
+  }
+
+  const int x_off = GET_MV_RAWPEL(mbmi->mv[0].as_mv.col);
+  const int y_off = GET_MV_RAWPEL(mbmi->mv[0].as_mv.row);
+  const int x_off_p = x_off >> pd->subsampling_x;
+  const int y_off_p = y_off >> pd->subsampling_y;
+  const int mi_x_p = mi_x >> pd->subsampling_x;
+  const int mi_y_p = mi_y >> pd->subsampling_y;
+  const int width_p = pd->dst.width;
+  const int height_p = pd->dst.height;
+
+  int ref_w = bw;
+  if ((mi_x_p + bw) >= width_p) ref_w = width_p - mi_x_p;
+  int ref_h = bh;
+  if ((mi_y_p + bh) >= height_p) ref_h = height_p - mi_y_p;
+
+  const uint16_t *recon_buf = orig_dst_buf;
+  int recon_stride = orig_dst_stride;
+  if (ctx != NULL) {
+    recon_buf = ctx->plane[plane];
+    recon_stride = ctx->stride[plane];
+  }
+  const int ref_stride = pd->pre[0].stride;
+  const uint16_t *const ref_buf =
+      pd->pre[0].buf + y_off_p * ref_stride + x_off_p;
+
+  const int need_quad = (plane == 0) && (mbmi->bawp_flag[0] == 1);
+  int sum_x = 0, sum_y = 0, sum_xx = 0, sum_xy = 0, count = 0;
+
+  BawpParamCacheEntry *const p_entries = cache->params[plane];
+  const int num_p = cache->num_params[plane];
+  int found_p = -1;
+  for (int i = 0; i < num_p; ++i) {
+    const BawpParamCacheEntry *const pe = &p_entries[i];
+    if (pe->recon_buf == recon_buf && pe->recon_stride == recon_stride &&
+        pe->ref_buf == ref_buf && pe->ref_stride == ref_stride &&
+        pe->ref_w == ref_w && pe->ref_h == ref_h &&
+        pe->up_avail == xd->up_available &&
+        pe->left_avail == xd->left_available) {
+      found_p = i;
+      break;
+    }
+  }
+
+  if (found_p >= 0 && (!need_quad || p_entries[found_p].has_quad)) {
+    const BawpParamCacheEntry *const pe = &p_entries[found_p];
+    sum_x = pe->sum_x;
+    sum_y = pe->sum_y;
+    sum_xx = pe->sum_xx;
+    sum_xy = pe->sum_xy;
+    count = pe->count;
+  } else {
+    const int max_numb_each_size =
+        plane ? (BAWP_MAX_REF_NUMB >> 1) : BAWP_MAX_REF_NUMB;
+    const int cbw = AVMMIN(ref_w, max_numb_each_size);
+    const int cbh = AVMMIN(ref_h, max_numb_each_size);
+    const uint16_t *const recon_top = recon_buf - BAWP_REF_LINES * recon_stride;
+    const uint16_t *const recon_left = recon_buf - BAWP_REF_LINES;
+    const uint16_t *const ref_top = ref_buf - BAWP_REF_LINES * ref_stride;
+    const uint16_t *const ref_left = ref_buf - BAWP_REF_LINES;
+
+    av2_bawp_compute_sums(recon_top, recon_left, recon_stride, ref_top,
+                          ref_left, ref_stride, cbw, cbh, xd->up_available,
+                          xd->left_available, need_quad, &sum_x, &sum_y,
+                          &sum_xx, &sum_xy, &count);
+
+    int slot = found_p;
+    if (slot < 0) {
+      slot = cache->next_params[plane];
+      cache->next_params[plane] =
+          (slot + 1 < BAWP_PARAM_CACHE_SLOTS) ? (slot + 1) : 0;
+      if (cache->num_params[plane] < BAWP_PARAM_CACHE_SLOTS)
+        cache->num_params[plane]++;
+    }
+    BawpParamCacheEntry *const pe = &p_entries[slot];
+    pe->recon_buf = recon_buf;
+    pe->recon_stride = recon_stride;
+    pe->ref_buf = ref_buf;
+    pe->ref_stride = ref_stride;
+    pe->ref_w = ref_w;
+    pe->ref_h = ref_h;
+    pe->up_avail = (uint8_t)xd->up_available;
+    pe->left_avail = (uint8_t)xd->left_available;
+    pe->has_quad = (uint8_t)need_quad;
+    pe->count = count;
+    pe->sum_x = sum_x;
+    pe->sum_y = sum_y;
+    pe->sum_xx = sum_xx;
+    pe->sum_xy = sum_xy;
+  }
+
+  av2_bawp_finalize_params(cm, mbmi, 0, plane, sum_x, sum_y, sum_xx, sum_xy,
+                           count);
+  av2_make_bawp_block_src(cached_mc, bw, orig_dst_buf, orig_dst_stride,
+                          mbmi->bawp_alpha[plane][0], mbmi->bawp_beta[plane][0],
+                          8, bw, bh, xd->bd);
+  return 1;
+}
+
 void av2_enc_build_inter_predictor(const AV2_COMMON *cm, MACROBLOCKD *xd,
                                    int mi_row, int mi_col,
                                    const BUFFER_SET *ctx, BLOCK_SIZE bsize,
@@ -198,6 +378,48 @@ void av2_enc_build_inter_predictor(const AV2_COMMON *cm, MACROBLOCKD *xd,
       mbmi->bawp_flag[1] = 0;
       break;
     }
+  }
+
+  BawpPredCache *const bawp_cache = xd->bawp_cache;
+  const int can_use_bawp_cache =
+      bawp_cache != NULL && bawp_cache->active && !has_second_ref(mbmi) &&
+      mbmi->motion_mode == SIMPLE_TRANSLATION &&
+      !is_intrabc_block(mbmi, xd->tree_type) && !mbmi->refinemv_flag &&
+      !is_tip_ref_frame(mbmi->ref_frame[0]) &&
+      !av2_is_scaled(get_ref_scale_factors_const(cm, mbmi->ref_frame[0])) &&
+      !is_global_mv_block(mbmi,
+                          xd->global_motion[mbmi->ref_frame[0]].wmtype) &&
+      mbmi->interp_fltr < SWITCHABLE_FILTERS;
+
+  if (can_use_bawp_cache) {
+    if (bawp_cache->mi_row != mi_row || bawp_cache->mi_col != mi_col ||
+        bawp_cache->bsize != bsize ||
+        bawp_cache->uv_bsize != mbmi->sb_type[PLANE_TYPE_UV] ||
+        bawp_cache->ref_frame != mbmi->ref_frame[0] ||
+        bawp_cache->tree_type != xd->tree_type || bawp_cache->bd != xd->bd) {
+      av2_bawp_cache_reset(bawp_cache);
+      bawp_cache->mi_row = mi_row;
+      bawp_cache->mi_col = mi_col;
+      bawp_cache->bsize = bsize;
+      bawp_cache->uv_bsize = mbmi->sb_type[PLANE_TYPE_UV];
+      bawp_cache->ref_frame = mbmi->ref_frame[0];
+      bawp_cache->tree_type = xd->tree_type;
+      bawp_cache->bd = xd->bd;
+    }
+    const int mi_x = mi_col * MI_SIZE;
+    const int mi_y = mi_row * MI_SIZE;
+    for (int plane = plane_from; plane <= plane_to; ++plane) {
+      if (plane && !xd->is_chroma_ref) break;
+      if (!build_inter_predictor_plane_cached(cm, xd, plane, mbmi, ctx, mi_x,
+                                              mi_y, tip_unit_hooks,
+                                              bawp_cache)) {
+        enc_build_inter_predictors(cm, xd, plane, mbmi, ctx, 0,
+                                   xd->plane[plane].width,
+                                   xd->plane[plane].height, mi_x, mi_y,
+                                   tip_unit_hooks);
+      }
+    }
+    return;
   }
 
   int is_refinemv_supported =
