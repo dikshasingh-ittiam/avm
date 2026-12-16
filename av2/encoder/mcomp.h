@@ -200,6 +200,10 @@ typedef struct {
                           // search if close to the start_mv.
   int force_mesh_thresh;  // Forces mesh search if the residue variance is
                           // higher than the threshold.
+
+  // Stride between refining restarts in full_pixel_diamond() for inter NSTEP
+  // searches (0 or 1 = run every restart).
+  int nstep_restart_stride;
   const struct MESH_PATTERN *mesh_patterns[2];
 
   // Use maximum search interval of 4 if true. This helps motion search to find

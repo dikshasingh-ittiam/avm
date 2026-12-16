@@ -309,6 +309,8 @@ void av2_single_motion_search(const AV2_COMP *const cpi, MACROBLOCK *x,
   av2_make_default_fullpel_ms_params(&full_ms_params, cpi, x, bsize, &ref_mv,
                                      pb_mv_precision, is_ibc_cost,
                                      src_search_sites, fine_search_interval);
+  full_ms_params.nstep_restart_stride =
+      frame_is_intra_only(cm) ? 0 : cpi->sf.mv_sf.nstep_restart_stride;
 
   // A search whose inputs repeat within the superblock, mostly the wet pass
   // repeating a search of the dry pass, takes the stored result.
@@ -1533,6 +1535,8 @@ int_mv av2_simple_motion_search(AV2_COMP *const cpi, MACROBLOCK *x, int mi_row,
   av2_make_default_fullpel_ms_params(&full_ms_params, cpi, x, bsize, &ref_mv,
                                      pb_mv_precision, is_ibc_cost,
                                      src_search_sites, fine_search_interval);
+  full_ms_params.nstep_restart_stride =
+      frame_is_intra_only(cm) ? 0 : cpi->sf.mv_sf.nstep_restart_stride;
   full_pel_lower_mv_precision(&start_mv, pb_mv_precision);
 
   var = av2_full_pixel_search(start_mv, &full_ms_params, step_param,
@@ -1679,6 +1683,8 @@ int_mv av2_simple_motion_search_ext(AV2_COMP *const cpi,
   av2_make_default_fullpel_ms_params(&full_ms_params, cpi, x, bsize, &ref_mv,
                                      pb_mv_precision, is_ibc_cost,
                                      src_search_sites, fine_search_interval);
+  full_ms_params.nstep_restart_stride =
+      frame_is_intra_only(cm) ? 0 : cpi->sf.mv_sf.nstep_restart_stride;
 
   full_pel_lower_mv_precision(&start_mv, pb_mv_precision);
 

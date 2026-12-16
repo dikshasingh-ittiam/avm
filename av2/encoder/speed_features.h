@@ -710,6 +710,12 @@ typedef struct MV_SPEED_FEATURES {
   // Prune mesh search.
   int prune_mesh_search;
 
+  // Stride between refining restarts in full_pixel_diamond() for inter NSTEP
+  // searches.
+  //   0 or 1: off (run every refining restart).
+  //   K > 1: run every K-th refining restart (skipping K - 1 between them).
+  int nstep_restart_stride;
+
   // Use the rd cost around the best FULLPEL_MV to speed up subpel search
   int use_fullpel_costlist;
 

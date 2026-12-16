@@ -991,6 +991,8 @@ static void set_good_speed_features_framesize_independent(
                                           : MULTI_WINNER_MODE_OFF;
 
     sf->mv_sf.prune_mesh_search = 1;
+    sf->mv_sf.nstep_restart_stride =
+        (!boosted && cm->current_frame.pyramid_level >= 3) ? 2 : 0;
     sf->mv_sf.newmv_drl_search_limit =
         (!is_4k_or_larger &&
          (boosted || (is_scc_strong && cm->current_frame.pyramid_level <= 3)))
@@ -1534,6 +1536,7 @@ static AVM_INLINE void init_mv_sf(MV_SPEED_FEATURES *mv_sf) {
   mv_sf->auto_mv_step_size = 0;
   mv_sf->exhaustive_searches_thresh = 0;
   mv_sf->prune_mesh_search = 0;
+  mv_sf->nstep_restart_stride = 0;
   mv_sf->reduce_search_range = 0;
   mv_sf->skip_second_best_subpel = 0;
   mv_sf->predict_repeated_newmv = 0;
