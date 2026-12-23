@@ -374,6 +374,14 @@ int av2_init_search_range(int size, int enable_high_motion) {
 #define SSE_LAMBDA_HDRES 1  // Used by mv_cost_err_fn
 #define SAD_LAMBDA_HDRES 8  // Used by mvsad_err_cost during full pixel search
 
+static INLINE int count_quniform_code_bits(int alphabet_size,
+                                           int symbol_value) {
+  if (alphabet_size <= 1) return 0;
+  const int msb_plus_one = get_msb(alphabet_size) + 1;
+  const int split_threshold = (1 << msb_plus_one) - alphabet_size;
+  return symbol_value < split_threshold ? msb_plus_one - 1 : msb_plus_one;
+}
+
 static INLINE int get_vq_col_mvd_cost(const MvCosts *mv_costs,
                                       const MvSubpelPrecision pb_mv_precision,
                                       const int max_coded_value, int col,
@@ -399,8 +407,7 @@ static INLINE int get_vq_col_mvd_cost(const MvCosts *mv_costs,
   if (max_coded_value > max_trunc_unary_value && col >= max_trunc_unary_value) {
     int remainder = col - max_trunc_unary_value;
     int remainder_max_value = max_coded_value - max_trunc_unary_value;
-    int length =
-        avm_count_primitive_quniform(remainder_max_value + 1, remainder);
+    int length = count_quniform_code_bits(remainder_max_value + 1, remainder);
     cost += av2_cost_literal(length);
   }
   return cost;
@@ -433,6 +440,57 @@ static INLINE int get_vq_mvd_cost(const MV mv_diff,
                                   const IntraBCMvCosts *dv_costs) {
   if (is_adaptive_mvd) {
     return get_vq_amvd_cost(mv_diff, mv_costs);
+  }
+  if (!is_ibc_cost) {
+    const int *joint_shell_cost =
+        mv_costs->nmv_joint_shell_cost[pb_mv_precision];
+    if ((mv_diff.row | mv_diff.col) == 0) {
+      return joint_shell_cost[0];
+    }
+    const int start_lsb = MV_PRECISION_ONE_EIGHTH_PEL - pb_mv_precision;
+    const int scaled_row = abs(mv_diff.row) >> start_lsb;
+    const int scaled_col = abs(mv_diff.col) >> start_lsb;
+    const int shell_index = scaled_row + scaled_col;
+    int total_cost = joint_shell_cost[shell_index];
+    if (shell_index > 0) {
+      const int maximum_pair_index = shell_index >> 1;
+      const int this_pair_index = scaled_col <= maximum_pair_index
+                                      ? scaled_col
+                                      : shell_index - scaled_col;
+      if (maximum_pair_index > 0) {
+        const int max_idx_bits =
+            AVMMIN(maximum_pair_index, MAX_COL_TRUNCATED_UNARY_VAL);
+        const int coded_col = this_pair_index > MAX_COL_TRUNCATED_UNARY_VAL
+                                  ? MAX_COL_TRUNCATED_UNARY_VAL
+                                  : this_pair_index;
+        total_cost +=
+            mv_costs->col_mv_greater_flags_costs[pb_mv_precision][max_idx_bits]
+                                                [coded_col];
+        if (maximum_pair_index > MAX_COL_TRUNCATED_UNARY_VAL &&
+            this_pair_index >= MAX_COL_TRUNCATED_UNARY_VAL) {
+          const int remainder = this_pair_index - MAX_COL_TRUNCATED_UNARY_VAL;
+          const int remainder_max =
+              maximum_pair_index - MAX_COL_TRUNCATED_UNARY_VAL;
+          total_cost += av2_cost_literal(
+              count_quniform_code_bits(remainder_max + 1, remainder));
+        }
+      }
+      if (!((this_pair_index == maximum_pair_index) &&
+            ((shell_index & 1) == 0))) {
+        const int context_index =
+            AVMMIN(get_msb(shell_index), NUM_CTX_COL_MV_INDEX - 1);
+        total_cost +=
+            mv_costs->col_mv_index_cost[pb_mv_precision][context_index]
+                                       [scaled_col > maximum_pair_index];
+      }
+    }
+    if (mv_diff.row != 0) {
+      total_cost += mv_costs->nmv_sign_cost[0][mv_diff.row < 0];
+    }
+    if (mv_diff.col != 0) {
+      total_cost += mv_costs->nmv_sign_cost[1][mv_diff.col < 0];
+    }
+    return total_cost;
   }
   // DV cost tables are only built for the IntraBC precision set.
   assert(IMPLIES(is_ibc_cost, av2_intraBc_precision_to_index[pb_mv_precision] <
@@ -618,10 +676,11 @@ static INLINE int mv_err_cost(const MV mv,
 
   switch (mv_cost_type) {
     case MV_COST_ENTROPY:
-      return get_mv_cost_with_precision(
-          mv, ref_mv, mv_cost_params->pb_mv_precision,
-          mv_cost_params->is_adaptive_mvd, mv_cost_params->is_ibc_cost,
-          mv_costs, mv_costs->errorperbit,
+      return (int)ROUND_POWER_OF_TWO_64(
+          (int64_t)get_vq_mvd_cost(diff, pb_mv_precision, mv_costs,
+                                   mv_cost_params->is_adaptive_mvd,
+                                   mv_cost_params->is_ibc_cost, NULL) *
+              mv_costs->errorperbit,
           RDDIV_BITS + AV2_PROB_COST_SHIFT - RD_EPB_SHIFT +
               PIXEL_TRANSFORM_ERROR_SCALE);
 
@@ -1663,7 +1722,9 @@ static int fast_bigdia_search(const FULLPEL_MV start_mv,
 static int diamond_search_sad(FULLPEL_MV start_mv,
                               const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
                               const int search_step, int *num00,
-                              FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv) {
+                              FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv,
+                              int use_cached_start,
+                              unsigned int *start_sad_io) {
   const struct buf_2d *const src = ms_params->ms_buffers.src;
   const struct buf_2d *const ref = ms_params->ms_buffers.ref;
 
@@ -1699,30 +1760,33 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
   *best_mv = start_mv;
 
   // Check the starting position
-
-  if (ms_params->is_intra_mode && ms_params->cm->features.allow_local_intrabc) {
-    MV sub_mv = { (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(start_mv.row),
-                  (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(start_mv.col) };
-    if (av2_enc_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd,
-                            ms_params->mi_row, ms_params->mi_col,
-                            ms_params->bsize, ms_params->mib_size_log2)) {
-      best_address = get_buf_from_fullmv(ref, &start_mv);
+  best_address = get_buf_from_fullmv(ref, &start_mv);
+  if (use_cached_start) {
+    bestsad = *start_sad_io;
+  } else {
+    if (ms_params->is_intra_mode &&
+        ms_params->cm->features.allow_local_intrabc) {
+      MV sub_mv = { (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(start_mv.row),
+                    (MV_COMP_DATA_TYPE)GET_MV_SUBPEL(start_mv.col) };
+      if (av2_enc_is_dv_valid(sub_mv, ms_params->cm, ms_params->xd,
+                              ms_params->mi_row, ms_params->mi_col,
+                              ms_params->bsize, ms_params->mib_size_log2)) {
+        bestsad =
+            get_mvpred_compound_sad(ms_params, src, best_address, ref_stride);
+        bestsad += mvsad_err_cost(*best_mv, &ms_params->mv_cost_params);
+      }
+    } else {
       bestsad =
           get_mvpred_compound_sad(ms_params, src, best_address, ref_stride);
       bestsad += mvsad_err_cost(*best_mv, &ms_params->mv_cost_params);
-    } else {
-      best_address = get_buf_from_fullmv(ref, &start_mv);
-      bestsad = INT_MAX;
     }
-  } else {
-    best_address = get_buf_from_fullmv(ref, &start_mv);
-    bestsad = get_mvpred_compound_sad(ms_params, src, best_address, ref_stride);
-    bestsad += mvsad_err_cost(*best_mv, &ms_params->mv_cost_params);
+    *start_sad_io = bestsad;
   }
 
   // IntraBC block vectors must also pass av2_is_dv_valid().
   const int check_dv =
       ms_params->is_intra_mode && ms_params->cm->features.allow_local_intrabc;
+  const int use_site_offsets = (prec_shift == 0 && cfg->stride == ref_stride);
   int next_step_size = tot_steps > 2 ? cfg->radius[tot_steps - 2] : 1;
   for (int step = tot_steps - 1; step >= 0; --step) {
     const search_site *site = cfg->site[step];
@@ -1776,10 +1840,17 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
         }
         if (!valid) continue;
 
-        for (j = 0; j < 4; j++) {
-          int row = (site[idx + j].mv.row * prec_multiplier);
-          int col = (site[idx + j].mv.col * prec_multiplier);
-          block_offset[j] = (row * ref_stride + col) + best_address;
+        if (use_site_offsets) {
+          block_offset[0] = best_address + site[idx].offset;
+          block_offset[1] = best_address + site[idx + 1].offset;
+          block_offset[2] = best_address + site[idx + 2].offset;
+          block_offset[3] = best_address + site[idx + 3].offset;
+        } else {
+          for (j = 0; j < 4; j++) {
+            int row = (site[idx + j].mv.row * prec_multiplier);
+            int col = (site[idx + j].mv.col * prec_multiplier);
+            block_offset[j] = (row * ref_stride + col) + best_address;
+          }
         }
 
         ms_params->sdx4df(src_buf, src_stride, block_offset, ref_stride, sads);
@@ -1848,8 +1919,11 @@ static int diamond_search_sad(FULLPEL_MV start_mv,
       }
       best_mv->row += (site[best_site].mv.row * prec_multiplier);
       best_mv->col += (site[best_site].mv.col * prec_multiplier);
-      best_address += (site[best_site].mv.row * prec_multiplier) * ref_stride +
-                      (site[best_site].mv.col * prec_multiplier);
+      best_address +=
+          use_site_offsets
+              ? site[best_site].offset
+              : (site[best_site].mv.row * prec_multiplier) * ref_stride +
+                    (site[best_site].mv.col * prec_multiplier);
 
       is_off_center = 1;
     }
@@ -1876,13 +1950,16 @@ static int full_pixel_diamond(const FULLPEL_MV start_mv,
                               const int step_param, int *cost_list,
                               FULLPEL_MV *best_mv, FULLPEL_MV *second_best_mv) {
   const search_site_config *cfg = ms_params->search_sites;
+  unsigned int start_sad = INT_MAX;
   int thissme, n, num00 = 0;
-  int bestsme = diamond_search_sad(start_mv, ms_params, step_param, &n, best_mv,
-                                   second_best_mv);
+  int bestsme =
+      diamond_search_sad(start_mv, ms_params, step_param, &n, best_mv,
+                         second_best_mv, /*use_cached_start=*/0, &start_sad);
 
   if (bestsme < INT_MAX) {
     bestsme = get_mvpred_compound_var_cost(ms_params, best_mv);
   }
+  FULLPEL_MV last_eval_mv = *best_mv;
 
   // If there won't be more n-step search, check to see if refining search is
   // needed.
@@ -1897,15 +1974,20 @@ static int full_pixel_diamond(const FULLPEL_MV start_mv,
       // best mv gets incorrectly overwritten. Fix it later.
       FULLPEL_MV tmp_best_mv;
       thissme = diamond_search_sad(start_mv, ms_params, step_param + n, &num00,
-                                   &tmp_best_mv, second_best_mv);
+                                   &tmp_best_mv, second_best_mv,
+                                   /*use_cached_start=*/1, &start_sad);
 
-      if (thissme < INT_MAX) {
+      if (thissme < INT_MAX &&
+          (tmp_best_mv.row != best_mv->row ||
+           tmp_best_mv.col != best_mv->col) &&
+          (tmp_best_mv.row != last_eval_mv.row ||
+           tmp_best_mv.col != last_eval_mv.col)) {
         thissme = get_mvpred_compound_var_cost(ms_params, &tmp_best_mv);
-      }
-
-      if (thissme < bestsme) {
-        bestsme = thissme;
-        *best_mv = tmp_best_mv;
+        last_eval_mv = tmp_best_mv;
+        if (thissme < bestsme) {
+          bestsme = thissme;
+          *best_mv = tmp_best_mv;
+        }
       }
     }
   }
