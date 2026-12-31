@@ -960,11 +960,10 @@ typedef struct INTER_MODE_SPEED_FEATURES {
   int prune_comp_type_by_comp_avg;
 
   // Skip some ref frames in compound motion search by single motion search
-  // result. Has three levels for now: 0 referring to no skipping, and 1 - 3
+  // result. Has four levels for now: 0 referring to no skipping, and 1 - 4
   // increasing aggressiveness of skipping in order.
-  // Note: The search order might affect the result. It assumes that the single
-  // reference modes are searched before compound modes. It is better to search
-  // same single inter mode as a group.
+  // Note: The search order might affect the result; single_rd_order is
+  // refreshed incrementally as new single-reference modes are evaluated.
   int prune_comp_search_by_single_result;
 
   // If 1 we iterate finding a best reference for 2 ref frames together - via

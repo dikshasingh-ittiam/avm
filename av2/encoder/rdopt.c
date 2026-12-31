@@ -8844,7 +8844,7 @@ static int inter_mode_search_order_independent_skip(
   return 0;
 }
 
-static AVM_NOINLINE void collect_single_states(
+static AVM_NOINLINE int collect_single_states(
     const AV2_COMMON *const cm, MACROBLOCK *x,
     InterModeSearchState *search_state, const MB_MODE_INFO *const mbmi) {
   const FeatureFlags *const features = &cm->features;
@@ -8857,13 +8857,13 @@ static AVM_NOINLINE void collect_single_states(
   // When dir is -1, the reference frame based ranking is not performed.
   // Return as the later stats update assumes that the codec knows the
   // relative position of the reference frame with respect to current frame.
-  if (dir == -1) return;
+  if (dir == -1) return -1;
 
   const int mode_offset = INTER_OFFSET(this_mode);
   const int ref_set = get_drl_refmv_count(features->max_drl_bits, x,
                                           mbmi->ref_frame, this_mode, 0);
   assert(!has_second_drl(mbmi));
-  if (mbmi->use_amvd) return;
+  if (mbmi->use_amvd) return -1;
   // Simple rd
   int64_t simple_rd = search_state->simple_rd[mode_offset][0][ref_frame];
   for (int ref_mv_idx = 1; ref_mv_idx < ref_set; ++ref_mv_idx) {
@@ -8898,18 +8898,22 @@ static AVM_NOINLINE void collect_single_states(
     state_m[j] = state_m[j - 1];
   state_m[j] = this_state_m;
   search_state->single_state_modelled_cnt[dir][mode_offset]++;
+  return dir;
 }
 
 static AVM_NOINLINE void analyze_single_states(
-    const AV2_COMP *cpi, InterModeSearchState *search_state) {
+    const AV2_COMP *cpi, InterModeSearchState *search_state,
+    int dirty_dir_mask) {
   const int prune_level = cpi->sf.inter_sf.prune_comp_search_by_single_result;
   assert(prune_level >= 1);
+  const int prune_factor = prune_level >= 2 ? 6 : 5;
   int i, j, dir, mode;
 
   for (dir = 0; dir < 2; ++dir) {
+    if (!(dirty_dir_mask & (1 << dir))) continue;
+
     int64_t best_rd;
     SingleInterModeState(*state)[SINGLE_REF_FRAMES];
-    const int prune_factor = prune_level >= 2 ? 6 : 5;
 
     // Use the best rd of GLOBALMV or NEWMV to prune the unlikely reference
     // frames for all the modes (NEARMV may not have same motion vectors).
@@ -8919,11 +8923,12 @@ static AVM_NOINLINE void analyze_single_states(
     best_rd = AVMMIN(state[INTER_OFFSET(NEWMV)][0].rd,
                      state[INTER_OFFSET(GLOBALMV)][0].rd);
     for (mode = 0; mode < SINGLE_INTER_MODE_NUM; ++mode) {
-      for (i = 1; i < search_state->single_state_cnt[dir][mode]; ++i) {
-        if (state[mode][i].rd != INT64_MAX &&
-            (state[mode][i].rd >> 3) * prune_factor > best_rd) {
-          state[mode][i].valid = 0;
-        }
+      const int cnt = search_state->single_state_cnt[dir][mode];
+      if (cnt > 0) state[mode][0].valid = 1;
+      for (i = 1; i < cnt; ++i) {
+        state[mode][i].valid =
+            !(state[mode][i].rd != INT64_MAX &&
+              (state[mode][i].rd >> 3) * prune_factor > best_rd);
       }
     }
 
@@ -8931,17 +8936,16 @@ static AVM_NOINLINE void analyze_single_states(
     best_rd = AVMMIN(state[INTER_OFFSET(NEWMV)][0].rd,
                      state[INTER_OFFSET(GLOBALMV)][0].rd);
     for (mode = 0; mode < SINGLE_INTER_MODE_NUM; ++mode) {
-      for (i = 1; i < search_state->single_state_modelled_cnt[dir][mode]; ++i) {
-        if (state[mode][i].rd != INT64_MAX &&
-            (state[mode][i].rd >> 3) * prune_factor > best_rd) {
-          state[mode][i].valid = 0;
-        }
+      const int cnt = search_state->single_state_modelled_cnt[dir][mode];
+      if (cnt > 0) state[mode][0].valid = 1;
+      for (i = 1; i < cnt; ++i) {
+        state[mode][i].valid =
+            !(state[mode][i].rd != INT64_MAX &&
+              (state[mode][i].rd >> 3) * prune_factor > best_rd);
       }
     }
-  }
 
-  // Ordering by simple rd first, then by modelled rd
-  for (dir = 0; dir < 2; ++dir) {
+    // Ordering by simple rd first, then by modelled rd
     for (mode = 0; mode < SINGLE_INTER_MODE_NUM; ++mode) {
       const int state_cnt_s = search_state->single_state_cnt[dir][mode];
       const int state_cnt_m =
@@ -8958,7 +8962,6 @@ static AVM_NOINLINE void analyze_single_states(
               state_s[i].ref_frame;
         }
       }
-      if (count >= max_candidates) continue;
 
       for (i = 0; i < state_cnt_m && count < max_candidates; ++i) {
         if (state_m[i].rd == INT64_MAX) break;
@@ -8984,6 +8987,10 @@ static AVM_NOINLINE void analyze_single_states(
         if (valid) {
           search_state->single_rd_order[dir][mode][count++] = ref_frame;
         }
+      }
+
+      for (i = count; i < SINGLE_REF_FRAMES; ++i) {
+        search_state->single_rd_order[dir][mode][i] = NONE_FRAME;
       }
     }
   }
@@ -9279,7 +9286,7 @@ typedef struct {
   mode_skip_mask_t *mode_skip_mask;
   InterModeSearchState *search_state;
   uint64_t skip_ref_frame_mask;
-  int reach_first_comp_mode;
+  int single_states_dirty_mask;
   int mode_thresh_mul_fact;
 } InterModeSFArgs;
 /*!\endcond */
@@ -9312,14 +9319,6 @@ static int skip_inter_mode(AV2_COMP *cpi, MACROBLOCK *x,
   if (ret == 1) return 1;
   *(args->skip_motion_mode) = (ret == 2);
 
-  // We've reached the first compound prediction mode, get stats from the
-  // single reference predictors to help with pruning
-  if (sf->inter_sf.prune_comp_search_by_single_result > 0 && comp_pred &&
-      args->reach_first_comp_mode == 0) {
-    analyze_single_states(cpi, args->search_state);
-    args->reach_first_comp_mode = 1;
-  }
-
   // Prune aggressively when best mode is skippable.
   int mul_fact = args->search_state->best_mode_skippable
                      ? args->mode_thresh_mul_fact
@@ -9338,6 +9337,11 @@ static int skip_inter_mode(AV2_COMP *cpi, MACROBLOCK *x,
   // prediction modes
   if (sf->inter_sf.prune_comp_search_by_single_result > 0 &&
       this_mode < NEAR_NEARMV_OPTFLOW && !has_second_drl(xd->mi[0])) {
+    if (args->single_states_dirty_mask) {
+      analyze_single_states(cpi, args->search_state,
+                            args->single_states_dirty_mask);
+      args->single_states_dirty_mask = 0;
+    }
     if (compound_skip_by_single_states(cpi, args->search_state, this_mode,
                                        ref_frame, second_ref_frame, x))
       return 1;
@@ -10919,8 +10923,10 @@ void av2_rd_pick_inter_mode_sb(struct AV2_COMP *cpi,
       // Collect_single_states uses simple_rd/modelled_rd populated by
       // handle_inter_mode even when this_rd == INT64_MAX, so call before
       // the early exit.
-      if (is_single_pred && prune_comp_by_single)
-        collect_single_states(cm, x, &search_state, mbmi);
+      if (is_single_pred && prune_comp_by_single) {
+        const int dir = collect_single_states(cm, x, &search_state, mbmi);
+        if (dir >= 0) sf_args.single_states_dirty_mask |= (1 << dir);
+      }
 
       if (this_rd == INT64_MAX) continue;
 
